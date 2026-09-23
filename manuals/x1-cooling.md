@@ -1,93 +1,95 @@
-# Hyper9 X1 Inverter Cooling — 1986 Ford Ranger EV
+# X1 Inverter Liquid Cooling
 
-**Controller:** NetGain Hyper9 X1 inverter, conduction-cooled (no internal liquid loop).
-All heat exits the flat aluminum base → thermal grease → the finned heatsink you've bolted on.
-**Status:** heatsink attached. Missing piece = airflow + a control trigger. The X1 has the trigger built in.
+Cooling loop for the NetGain/SME **AC-X1** inverter on the Ranger EV. The X1 is
+conduction-cooled — it dumps all its heat out its flat aluminum base. The
+**Inductive Autoworks cold plate** bolts to that base and carries the heat away
+in coolant. This doc = the loop we built around it.
 
-> **Do this first:** pull the heatsink and check the thermal grease — an even, thin layer across
-> the whole X1 base. The manual calls the thermal coupling "essential." Bad/patchy grease reads as a
-> false overtemp and derates you for no reason. Fix this before chasing fans.
+## Hardware
 
----
+- **Cold plate:** Inductive Autoworks billet-aluminum plate for AC-X1/X120/X144.
+  Ports = **1/8" NPT**. Mount bolts 1/4-20. X1 base → thermal grease → plate.
+- **Coolant kit:** EV West `EVW-COOL` ($399). Contains:
+  - **HC600** 12V DC brushless pump (480 L/h, 3m head, 10W, ~0.8A). 3-pin.
+  - **10-tube aluminum radiator** + dual **RDH1225B** 120mm 12V fans. 4-pin each.
+  - **1L aluminum reservoir** w/ sight glass.
+  - AN-6 braided hose (10 ft) + AN-6 fittings, incl **2× 1/8" NPT→AN-6**
+    (direct-fit to the cold plate).
+- **Coolant:** 1 gal **50/50 automotive antifreeze**, aluminum-safe (OAT/HOAT).
+  Plate is isolated from HV — plain coolant is fine. Pre-mixed 50/50, never tap water.
 
-## 1. What the manual actually requires
+## Thermal targets (X1 manual, pg 36)
 
-- **Heatsink operating range:** −40 to +95 °C
-- **Derating:** starts at **80 °C**, ramps 100 % → 50 % current by **95 °C**, thermal shutdown at 95 °C
-- **Faults:** `AL10` = >80 °C (limiting), `AL8` = >100 °C (blocking)
-- **NetGain's suggested fan control:** activate **55 °C** / deactivate **45 °C**
+- Derate starts **80°C** heatsink → 50% current by 95°C. **Shutdown 95°C.**
+- Faults: **AL10** >80°C (limiting), **AL8** >100°C (blocking).
+- Suggested fan control: **activate 55°C / deactivate 45°C**.
+- ⚠️ Thermal coupling is critical — good even layer of thermal grease between the
+  X1 base and the plate. Bad grease reads as false overtemp.
 
-The whole game is keeping the heatsink comfortably under 80 °C under sustained load. On a street
-Ranger, a fan across the fins almost certainly does it — liquid is the fallback, not the plan.
+## Loop order
 
----
+**reservoir (bottom) → pump inlet → [pump] → cold plate → radiator → reservoir (top)**
 
-## 2. The move — fan on the heatsink, switched by the X1 itself
+- **Reservoir = highest point.** Pump draws from the **bottom** port (always
+  flooded, never sucks air); radiator return comes into the **top** (air bubbles
+  rise out into the res headspace).
+- **Pump is directional** — flow arrow / axial port = inlet, side port = outlet.
+  Bench-test in water if unsure (don't run dry >1-2s).
+- Cold plate + radiator core + hoses = bidirectional, plumb whatever routes clean.
 
-The X1 has a generic digital output you can assign to **Controller Cooling**. It watches its own
-heatsink temp and switches the fan. **No Pi needed for this.**
+## Fittings / sealant
 
-### SmartView setup
-`Configure → System → Generic Outputs`
-- Function = **Motor and/or Controller Cooling**
-- Assign to **Digital Output 1 or 2**
-- Activation **55 °C** / deactivation **45 °C**
+- **Only the 1/8" NPT ends into the cold plate get sealant** (PTFE tape or paste) —
+  tapered pipe thread seals on the threads. 2 joints total.
+- **All AN-6 fittings = DRY, no tape** — they seal on the 37° flare, snug + a hair.
+- AN→BSPP adapters on pump/rad/res come pre-installed — leave them.
 
-The output energizes a **relay coil** (relay **not** included). The relay switches 12 V to the fan.
+## Radiator / fan orientation + grille
 
-> ⚠️ **Wire the relay BEFORE assigning the output in software.** The X1 faults if an output is
-> assigned with no matching load wired to it.
+- Fans mount on the **back (engine-bay) side** of the rad = pullers, airflow arrow
+  pointing **toward the rear** (same way the truck moves air). Both fans same direction.
+- **Grille block for aero is good** on an EV — the X1 rejects a fraction of what the
+  old engine radiator did, and the fans do the work, so the open grille is just drag.
+  BUT don't seal the rad in a dead-air box: give it a small dedicated **inlet +
+  exhaust path** so the fans aren't breathing their own hot air.
 
-### Wiring
-```
-X1 Digital Output ──▶ relay coil (85/86)
-Switched 12V ──[fuse]──▶ relay common (30)
-Relay N.O. (87) ──▶ fan (+)
-Fan (−) ──▶ chassis ground
-```
+## Wiring
 
-### Parts list (tiny)
-- **12 V fan** sized to blow across the fins.
-  - Axial (puller/pusher) if the fins are open to a clear air path.
-  - Squirrel-cage **blower** if the fins are tucked in tight and need forced flow.
-  - Fins ideally run vertical-ish so natural convection helps when the fan's off.
-- **Automotive relay** (Bosch-style, 30–40 A is overkill-safe) + **inline fuse** on the 12 V feed.
-- Switched 12 V source (so the fan can't run with the truck off).
+Whole loop draws **< ~2A** (pump 10W + 2 fans). Pinouts (EV West plug schematic):
 
-That's a full closed-loop system: X1 reads heatsink temp → kicks the fan on at 55 °C → off at 45 °C.
+- **Pump (3-pin):** red = +12V, black = GND, white = tach (unused).
+- **Fan (4-pin):** pin2 = +12V, pin1 (blk/white-dash) = GND, pin3 tach / pin4 PWM (unused).
 
----
+### Option A — key-on (simplest, current setup)
+- Join all three +12V → **one switched (ignition) circuit**, **5A fuse**.
+- Join all three grounds → ground bus / chassis.
+- Runs whenever the key's on. ⚠️ switched 12V, NOT constant (no battery drain when off).
 
-## 3. Prove it before spending more
+### Option B — X1 temperature control (upgrade)
+The X1 "Controller Cooling" generic output = **Digital Output 1 = K1-30**
+(spare = Digital Output 2 = K1-31). It's **active-LOW** (sinks to ground, does NOT
+source 12V) and has **NO internal flyback diode**.
 
-You already have inverter temp on CAN → it's on the dash. So don't buy liquid parts on spec:
+- Relay **30** → switched 12V (5A fuse) → **87** → pump + fan +12V
+- Relay **86** → switched 12V
+- Relay **85** → **K1-30** (X1 pulls it to ground when hot → coil energizes)
+- ⚠️ **flyback diode across 85↔86** (1N400x, band toward 86) — the digital output
+  has no internal diode, the coil spike will kill it otherwise.
+- SmartView: Configure → System → Generic Outputs → Cooling Fan → Digital Output 1
+  → activate 55°C / deactivate 45°C.
+- Note: K1-30 may be unpopulated in the standard K1 harness — check, add a TE
+  AMPSEAL pin (770854-1) if empty.
 
-1. Wire the fan + relay, assign the output, set 55/45.
-2. **Drive it** — hills, sustained load, hot day. Watch the heatsink temp.
-3. **Holds under ~70–75 °C → done forever.** The fan is the whole cooling system.
-4. **Heat-soaks past 80 °C and starts derating (`AL10`) → go to the liquid fallback.**
+## Fill / bleed / verify
 
----
+1. Fill from the reservoir with 50/50, cap loose.
+2. Bleed: jog the pump in short bursts, top off as air burps up, squeeze hoses to
+   push bubbles to the res. Repeat till flow's steady and level stops dropping.
+3. Leak-check at full pump — walk every joint, especially the NPT-into-plate ones.
+4. Verify: inverter temp is on the dashboard (CAN). Run under load, watch it climb
+   then hold well under 80°C. Fans should kick in and stall the rise.
 
-## 4. Fallback — liquid loop (only if the fan can't keep up)
+## Status
 
-Swap the finned heatsink for a liquid cold plate and build a small loop:
-
-- **Aluminum liquid cold plate** bolted to the X1 base (same thermal-grease rule — even, thin layer).
-- **12 V pump** (small EV/PC-grade circulation pump).
-- **Compact radiator** + **12 V fan** on the radiator.
-- **Reservoir**, mounted highest point so it self-primes and you can bleed air.
-- 50/50 coolant, standard hose + clamps (low pressure — not brake-line territory).
-
-Reuse the same X1 Controller Cooling output to switch the **pump + radiator fan** on the same
-55/45 thresholds. Everything else in section 2 carries over.
-
----
-
-## OPEN TODOs
-- [ ] Pull heatsink, verify even thermal-grease layer on the X1 base
-- [ ] Photograph heatsink + fin orientation in the bay → decides axial fan vs. blower
-- [ ] Wire relay + fused 12 V feed to the fan
-- [ ] SmartView: assign Generic Output → Controller Cooling, 55 °C on / 45 °C off (wire relay FIRST)
-- [ ] Shakedown drive watching heatsink temp on the dash — under 75 °C = done
-- [ ] Only if it derates past 80 °C: source cold plate + pump + radiator + reservoir for liquid loop
+✅ Cooling working (2026-08). Currently wired **key-on** (Option A). Optional TODO:
+add relay + K1-30 for X1 temp control if fan noise / parasitic draw becomes a bother.

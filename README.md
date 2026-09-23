@@ -2,6 +2,8 @@
 
 1986 Ford Ranger EV conversion — build files, firmware, and the openpilot port.
 
+Write-up of the whole build: [rievs.com/ford-ranger-ev-conversion](https://rievs.com/ford-ranger-ev-conversion/) · EV conversions in Rhode Island & the Northeast at [rievs.com](https://rievs.com/).
+
 ## layout
 
 - **`openpilot-port/`** — openpilot car port for the conversion. `spec/` documents the
