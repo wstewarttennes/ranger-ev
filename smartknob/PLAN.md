@@ -66,7 +66,9 @@ by-id, rotation 2, agents → west-4. On install day:
 
 ### 5. Later
 - [ ] Lights: wire the menu toggles to the X1 generic outputs (see `manuals/lights.md`)
-- [ ] openpilot: more than a status line
+- [x] openpilot submenu (dashboard): status, road/driver camera full-screen, bookmark, settings
+      switches, training data, reboot. Needs the Pi's SSH key on the comma (GithubSshKeys param)
+- [ ] comma disk 90% full (1025 min of drives), 0 used for training — check uploads / comma prime
 - [ ] Goblin TUI replaces herdr in the Agents slot
 
 ## Parts
