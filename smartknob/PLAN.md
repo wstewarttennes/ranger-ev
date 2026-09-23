@@ -26,8 +26,8 @@ CAN HAT overlay + CAN/kiosk config on this Pi). Pi `config.yaml` already has: kn
 by-id, rotation 2, agents → west-4. On install day:
 - [ ] Pi SSH key → west-4 `authorized_keys` (+ west-4 in the Pi's known_hosts)
 - [ ] Plug the knob into the Pi (via the powered hub)
-- [ ] `./deploy.sh` (rebuilds the image: pyserial, new code) — config.yaml already has
-      `knob: mode: serial` with the by-id device glob; compose mounts `/dev` for hot-plug
+- [ ] `scripts/deploy-app.sh` (syncs + rebuilds the image: pyserial, openssh, new code);
+      compose mounts `/dev` for hot-plug and `~/.ssh` read-only for herdr over SSH
 - [ ] Check logs: `knob: connected`, menu on the knob screen
 - [ ] Inventory USB (`lsusb`) + power draw; find the "something else"
 - [ ] Kiosk Chromium: allow the mic without a prompt (for voice)
@@ -43,7 +43,7 @@ by-id, rotation 2, agents → west-4. On install day:
       pre-typed (not run). Laptop attaches: `herdr --remote westonstewart-tennes@west-4`
 - [ ] Check Claude is logged in on west-4 (first resume); answer the trust prompts
 - [ ] If good: move the other repos + workspaces the same way (41 more folders)
-- [ ] Pi's SSH key authorized there; `agents.herdr_host: weston@<host>` in config.yaml
+- [x] `agents.herdr_host: westonstewart-tennes@west-4` in the Pi's config.yaml (Pi key: see §1)
 - [ ] Laptop attaches to the same sessions with `herdr --remote`
 - [ ] Voice assistant: consider a stricter permission mode than auto for the truck
 
