@@ -1,0 +1,74 @@
+# SmartKnob / truck control — plan + status
+
+Last updated 2026-09-22. Code: `smartknob/firmware` (this repo) + `ranger-dashboard/src/knob`,
+`src/agents`, `src/pioneer`. Hardware notes: `smartknob/README.md`, `manuals/pioneer-remote.md`.
+
+## Working now (on the Mac, knob on USB)
+
+- Custom knob firmware: haptic detents + end stops, round screen, push / hold, serial
+  protocol. Stock firmware backed up (`smartknob/backup/`, local only).
+- Knob menu (Pi-owned, `src/knob/menu.yaml`) + the same menu on screen via **☰**:
+  - **CarPlay**: Volume, Track, Play/Pause, Mute, Siri, Source, Hang up — **dry run** until
+    the Pioneer board exists
+  - **Tabs**: switch dashboard tabs; push to step through a tab's buttons
+  - **Agents**: herdr workspaces → tabs → live terminal; type, keys, push-to-talk
+  - **Lights**: toggles — **stubs** (not wired to the X1 outputs)
+  - **openpilot**: status only
+  - **Voice assistant**: own Claude Code session (herdr workspace `assistant`, `~/dev`),
+    answers read aloud from its `SAY:` line
+- Speech-to-text: faster-whisper, local, no key. Answers spoken by the browser.
+
+## To do
+
+### 1. Pi deploy (needs the truck on + Tailscale)
+- [ ] Plug the knob into the Pi (via the powered hub)
+- [ ] `./deploy.sh` (rebuilds the image: pyserial, new code) — config.yaml already has
+      `knob: mode: serial` with the by-id device glob; compose mounts `/dev` for hot-plug
+- [ ] Check logs: `knob: connected`, menu on the knob screen
+- [ ] Inventory USB (`lsusb`) + power draw; find the "something else"
+- [ ] Kiosk Chromium: allow the mic without a prompt (for voice)
+- [ ] faster-whisper in the Pi image (`pip install .[voice]`), `agents.whisper_model: tiny.en`
+      if base.en is too slow
+
+### 2. Agents off the laptop → home server
+- [ ] Identify the "west server": the Mac hosting the Home Assistant VM (west-2 / west-4?)
+- [ ] Get it on Tailscale + SSH; install herdr + Claude Code, `gh auth login`, clone repos
+- [ ] Pi's SSH key authorized there; `agents.herdr_host: weston@<host>` in config.yaml
+- [ ] Laptop attaches to the same sessions with `herdr --remote`
+- [ ] Voice assistant: consider a stricter permission mode than auto for the truck
+
+### 3. Pioneer buttons (CarPlay menu → head unit)
+- [ ] Parts arrive (below)
+- [ ] 16k test on the W/R jack (uncut cable) — volume popup?
+- [ ] Build volume up only, verify, then the rest — `manuals/pioneer-remote.md`
+- [ ] Test whether Siri / Hang up need the ring instead of the tip
+- [ ] `pioneer: enabled: true`, redeploy
+
+### 4. Voice in the truck
+- [ ] USB speakerphone on the hub; pick it as the kiosk's mic/speaker
+- [ ] Later maybe: answers through the Pioneer speakers instead
+
+### 5. Later
+- [ ] Lights: wire the menu toggles to the X1 generic outputs (see `manuals/lights.md`)
+- [ ] openpilot: more than a status line
+- [ ] Goblin TUI replaces herdr in the Agents slot
+
+## Parts
+
+| part | status |
+|---|---|
+| PC817 optocouplers (TAODAN 50-pack) | in cart |
+| Resistor kit (ONJYHK 100 values; make 16k / 24k / 11k / 3.6k / 62k from pairs) | in cart |
+| 3.5mm stereo male-male cable (Syncwire) | in cart |
+| Perfboard, male header strip, F-F jumper wires, heat shrink | to order |
+| Powered USB hub, 12V-fed (or with a 12V→5V adapter) | to order |
+| USB speakerphone (Anker PowerConf) — keep out of direct sun (battery) | to order |
+| USB fan: move off the Pi onto a dumb USB car charger | todo |
+| Soldering iron, multimeter | if not already owned |
+
+## Known issues
+
+- 4 older dashboard tests fail (`test_hyper9` speed/motor, `test_vehicle_state` gear) —
+  from other uncommitted work on speed/gear logic, not the knob.
+- Pioneer resistor values are community-measured, not from Pioneer for the WC5700NEX.
+- End-stop stiffness above 2 makes the knob spin itself; it's capped.
