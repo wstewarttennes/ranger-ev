@@ -33,4 +33,4 @@ release FLASH.
 - Direction: SimpleFOC re-detects the sensor direction every boot, so rotation is
   folded through `FRAME = DIR * sensor_direction`. `DIR = 1` = clockwise counts up.
 - End stops above `e 2` made the loop unstable and the motor spun itself.
-- Push = pushing the knob itself down (MT6701 push output), not a side button.
+- Click = tap the middle of the round screen (CST816S touch, center only), or the side button. There is no push-down.
