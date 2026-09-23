@@ -4,6 +4,7 @@
 //   i <title>\t<text>              info text
 //   x <status>                     status line at the bottom ("x" alone clears it)
 //   r <0-3>                        rotate the screen 0/90/180/270° to match how the knob is mounted
+//   l <0-100>                      backlight brightness %
 #include "display.h"
 
 #include <Arduino_GFX_Library.h>
@@ -22,6 +23,7 @@
 #define TFT_MOSI 12
 #define TFT_RST 9
 #define TFT_BL 13
+#define BL_CHANNEL 7   // LEDC channel for the backlight PWM (SimpleFOC's 3PWM uses MCPWM on the S3)
 #define TOUCH_SDA 6    // CST816S touch panel, I2C 0x15
 #define TOUCH_SCL 8
 #define TOUCH_ADDR 0x15
@@ -80,9 +82,14 @@ static std::vector<String> split(const String &s, char sep) {
 
 bool display_command(const String &line) {
   char c = line.length() ? line[0] : 0;
-  if (c != 'm' && c != 'v' && c != 'i' && c != 'x' && c != 'r') return false;
+  if (c != 'm' && c != 'v' && c != 'i' && c != 'x' && c != 'r' && c != 'l') return false;
   if (line.length() > 1 && line[1] != ' ') return false;
   String rest = line.length() > 2 ? line.substring(2) : "";
+  if (c == 'l') {
+    int pct = constrain(rest.toInt(), 0, 100);
+    ledcWrite(BL_CHANNEL, map(pct, 0, 100, 0, 255));
+    return true;
+  }
   if (c == 'r') {
     rotation = constrain(rest.toInt(), 0, 3);   // applied by the draw task (it owns the canvas)
     dirty = true;
@@ -244,8 +251,9 @@ void display_begin() {
   C_STATUS = gfx->color565(0xff, 0x91, 0x00);
   gfx->fillScreen(0);
   gfx->flush();
-  pinMode(TFT_BL, OUTPUT);
-  digitalWrite(TFT_BL, HIGH);
+  ledcSetup(BL_CHANNEL, 5000, 8);
+  ledcAttachPin(TFT_BL, BL_CHANNEL);
+  ledcWrite(BL_CHANNEL, 255);
   Wire.begin(TOUCH_SDA, TOUCH_SCL, 400000);
   const uint8_t no_auto_sleep[] = {0xFE, 0x01};   // CST816S naps when idle and misses the start of a tap
   Wire.beginTransmission(TOUCH_ADDR);
