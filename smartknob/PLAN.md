@@ -59,6 +59,10 @@ by-id, rotation 2, agents → west-4. On install day:
 - [ ] Later maybe: answers through the Pioneer speakers instead
 
 ### 4b. Knob power follows the Pi (Weston, 2026-09-23)
+- [x] Firmware: no USB host for 15s -> motor + screen off, drop the power-hold latch (GPIO18)
+      = off on battery; if USB power is still there without a host, deep sleep + check every
+      10s. Plugging into a live Pi boots it. NOT FLASHED YET (flash via the Pi, truck on)
+- [ ] Verify in the truck: truck off -> knob dark within ~15s; truck on -> knob back
 - [ ] Knob must turn off when the Pi turns off and come back when it boots. Today it's
       USB-powered from the Pi; a Pi 5 can keep USB powered after shutdown while its supply
       is still connected. Options: Pi 5 EEPROM `POWER_OFF_ON_HALT=1` (cuts 5V on halt), and/or

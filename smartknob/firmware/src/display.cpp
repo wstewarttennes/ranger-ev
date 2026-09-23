@@ -241,6 +241,12 @@ static void displayTask(void *) {
   }
 }
 
+void display_off() {
+  if (mtx) xSemaphoreTake(mtx, portMAX_DELAY);   // keep the draw task off the bus from here on
+  ledcWrite(BL_CHANNEL, 0);
+  panel->displayOff();
+}
+
 void display_begin() {
   mtx = xSemaphoreCreateMutex();
   gfx->begin(40000000);

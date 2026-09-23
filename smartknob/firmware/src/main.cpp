@@ -15,6 +15,8 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <SimpleFOC.h>
+#include <driver/gpio.h>
+#include <esp_sleep.h>
 
 #include "display.h"
 
@@ -76,6 +78,15 @@ const float ENDSTOP_K = 20;
 const float ENDSTOP_C = 0.08;
 String line;
 
+// Power follows the Pi: the knob has its own battery, so when the truck (and the Pi) turns off
+// it would just keep running. No USB host for HOST_GONE_MS -> power down. On battery, dropping
+// the power-hold latch cuts power outright; plugging back into a powered USB port boots it.
+// If we're still alive after that, USB power is there without a host (a hub that stays on):
+// deep sleep and peek for the host every SLEEP_CHECK_S.
+const uint32_t HOST_GONE_MS = 15000;
+const uint64_t SLEEP_CHECK_S = 10;
+uint32_t host_seen_at = 0;
+
 template <typename T> T clampv(T v, T lo, T hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 void updateDerivative() {
@@ -114,7 +125,41 @@ void handleCommand(const String &cmd) {
   Serial.printf("ok w=%.1f s=%.2f e=%.2f n=%d p=%d\n", degrees(cfg.width), cfg.strength, cfg.endstop, cfg.num_positions, cfg.position);
 }
 
+void sleepUntilHost() {
+  // hold the power latch low and the backlight off through deep sleep (pins float otherwise)
+  for (gpio_num_t pin : {(gpio_num_t)PIN_POWER_HOLD, (gpio_num_t)13 /* TFT_BL */}) {
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(pin, 0);
+    gpio_hold_en(pin);
+  }
+  gpio_deep_sleep_hold_en();
+  esp_sleep_enable_timer_wakeup(SLEEP_CHECK_S * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+void powerDown() {
+  Serial.println("off: no host");
+  motor.move(0);
+  motor.loopFOC();
+  motor.disable();
+  display_off();
+  delay(50);
+  digitalWrite(PIN_POWER_HOLD, LOW);  // on battery: power is gone here
+  delay(1000);
+  sleepUntilHost();                   // still running = on USB power with no host
+}
+
 void setup() {
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+    // woke from the no-host sleep: only boot for real (motor alignment twitch, screen) if a
+    // host is there now. SOF frames show up within ~a second of the host enumerating us.
+    Serial.begin(115200);
+    delay(2000);
+    if (!HWCDC::isPlugged()) sleepUntilHost();
+  }
+  gpio_hold_dis((gpio_num_t)PIN_POWER_HOLD);
+  gpio_hold_dis((gpio_num_t)13);
+  gpio_deep_sleep_hold_dis();
   pinMode(PIN_POWER_HOLD, OUTPUT);
   digitalWrite(PIN_POWER_HOLD, HIGH);  // keep the power latch on when running from battery
   pinMode(PIN_PUSH, INPUT_PULLUP);
@@ -147,9 +192,16 @@ void setup() {
   updateDerivative();
   Serial.printf("sensor_direction %d\n", motor.sensor_direction == Direction::CCW ? -1 : 1);
   Serial.println("ok ready");
+  host_seen_at = millis();
 }
 
 void loop() {
+  if (HWCDC::isPlugged()) {
+    host_seen_at = millis();
+  } else if (millis() - host_seen_at > HOST_GONE_MS) {
+    powerDown();
+  }
+
   // serial commands
   while (Serial.available()) {
     char ch = Serial.read();
