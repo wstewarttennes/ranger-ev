@@ -2,6 +2,7 @@
 // Haptic detents (same FOC setup as the Makerfabs stock firmware) + a line protocol over USB serial.
 //
 // knob -> host:   "pos <n>"   "press"   "release"   "click" (released < 500ms)   "long" (held 500ms)
+//                 (press = tap the middle of the screen, or the side button)
 //                 "ok ..."   "err ..."
 // clockwise = position goes up.
 // host -> knob:   "w <deg>"   detent width in degrees
@@ -118,6 +119,8 @@ void setup() {
   digitalWrite(PIN_POWER_HOLD, HIGH);  // keep the power latch on when running from battery
   pinMode(PIN_PUSH, INPUT_PULLUP);
 
+  // default USB RX buffer is 256 bytes; a 40-item menu line overflowed it and dropped newlines
+  Serial.setRxBufferSize(4096);
   Serial.begin(115200);
   delay(500);
   Serial.println("ranger-knob hello");
@@ -200,8 +203,9 @@ void loop() {
     display_position(cfg.position);
   }
 
-  // push button, 15ms debounce
-  bool down = digitalRead(PIN_PUSH) == LOW;
+  // "button": tap the middle of the screen (how the stock firmware clicked), or the side button.
+  // 15ms debounce
+  bool down = display_touch_down() || digitalRead(PIN_PUSH) == LOW;
   if (down != pressed && millis() - press_changed_at > 15) {
     pressed = down;
     press_changed_at = millis();

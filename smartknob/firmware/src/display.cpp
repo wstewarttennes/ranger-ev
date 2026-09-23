@@ -7,6 +7,7 @@
 #include "display.h"
 
 #include <Arduino_GFX_Library.h>
+#include <Wire.h>
 #include <vector>
 
 #include "fonts/FreeSans9pt7b.h"
@@ -21,6 +22,12 @@
 #define TFT_MOSI 12
 #define TFT_RST 9
 #define TFT_BL 13
+#define TOUCH_SDA 6    // CST816S touch panel, I2C 0x15
+#define TOUCH_SCL 8
+#define TOUCH_ADDR 0x15
+// only the middle of the screen counts as a press (same as Makerfabs' stock firmware), so
+// fingers gripping the edge of the knob while turning don't click
+#define TOUCH_RADIUS 70
 
 static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED, FSPI);
 static Arduino_GFX *panel = new Arduino_GC9A01(bus, TFT_RST, 0, true /* IPS */);
@@ -40,6 +47,22 @@ static int32_t position = 0;
 static SemaphoreHandle_t mtx;
 static volatile bool dirty = true;
 static volatile uint8_t rotation = 0, applied_rotation = 0;
+static volatile bool touch_down = false;
+
+bool display_touch_down() { return touch_down; }
+
+static bool readTouch() {
+  Wire.beginTransmission(TOUCH_ADDR);
+  Wire.write(0x02);   // finger count, then X/Y
+  if (Wire.endTransmission(true) != 0) return false;
+  uint8_t d[5];
+  if (Wire.requestFrom(TOUCH_ADDR, 5) != 5) return false;
+  for (auto &b : d) b = Wire.read();
+  if (d[0] == 0) return false;
+  int x = ((d[1] & 0x0f) << 8) | d[2], y = ((d[3] & 0x0f) << 8) | d[4];
+  int dx = x - 120, dy = y - 120;
+  return dx * dx + dy * dy <= TOUCH_RADIUS * TOUCH_RADIUS;
+}
 
 static uint16_t C_TEXT, C_MUTED, C_DIM, C_ACCENT, C_STATUS;
 
@@ -198,6 +221,7 @@ static void draw(const Screen &s, int32_t pos) {
 
 static void displayTask(void *) {
   for (;;) {
+    touch_down = readTouch();
     if (dirty) {
       dirty = false;
       xSemaphoreTake(mtx, portMAX_DELAY);
@@ -205,7 +229,8 @@ static void displayTask(void *) {
       xSemaphoreGive(mtx);
       draw(s, position);
     }
-    vTaskDelay(pdMS_TO_TICKS(15));
+    touch_down = readTouch();
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
@@ -221,6 +246,11 @@ void display_begin() {
   gfx->flush();
   pinMode(TFT_BL, OUTPUT);
   digitalWrite(TFT_BL, HIGH);
+  Wire.begin(TOUCH_SDA, TOUCH_SCL, 400000);
+  const uint8_t no_auto_sleep[] = {0xFE, 0x01};   // CST816S naps when idle and misses the start of a tap
+  Wire.beginTransmission(TOUCH_ADDR);
+  Wire.write(no_auto_sleep, 2);
+  Wire.endTransmission(true);
   // core 0: the motor loop owns core 1, a ~20ms flush there would make the detents stutter
   xTaskCreatePinnedToCore(displayTask, "display", 8192, nullptr, 1, nullptr, 0);
 }
