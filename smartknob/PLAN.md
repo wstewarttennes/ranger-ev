@@ -21,6 +21,10 @@ Last updated 2026-09-22. Code: `smartknob/firmware` (this repo) + `ranger-dashbo
 ## To do
 
 ### 1. Pi deploy (needs the truck on + Tailscale)
+**Use `ranger-dashboard/scripts/deploy-app.sh`, NOT `deploy.sh`** (deploy.sh writes a wrong
+CAN HAT overlay + CAN/kiosk config on this Pi). Pi `config.yaml` already has: knob serial
+by-id, rotation 2, agents → west-4. On install day:
+- [ ] Pi SSH key → west-4 `authorized_keys` (+ west-4 in the Pi's known_hosts)
 - [ ] Plug the knob into the Pi (via the powered hub)
 - [ ] `./deploy.sh` (rebuilds the image: pyserial, new code) — config.yaml already has
       `knob: mode: serial` with the by-id device glob; compose mounts `/dev` for hot-plug
@@ -30,9 +34,15 @@ Last updated 2026-09-22. Code: `smartknob/firmware` (this repo) + `ranger-dashbo
 - [ ] faster-whisper in the Pi image (`pip install .[voice]`), `agents.whisper_model: tiny.en`
       if base.en is too slow
 
-### 2. Agents off the laptop → home server
-- [ ] Identify the "west server": the Mac hosting the Home Assistant VM (west-2 / west-4?)
-- [ ] Get it on Tailscale + SSH; install herdr + Claude Code, `gh auth login`, clone repos
+### 2. Agents off the laptop → home server (west-4)
+- [x] west-4 (M1 Max, 32GB, always on; user `westonstewart-tennes`, key `west_ha_ed25519` or
+      the laptop's id_ed25519): herdr 0.7.5 as a LaunchAgent (`dev.herdr.server`), Claude
+      Code + gh already there. NOT the HA host (no VM on it).
+- [x] Pilot: `~/dev/ftf` copied (old one kept at `~/dev/ftf.old-2025-04`), 54 ftf Claude
+      sessions + prefs/skills/hook copied, herdr `ftf` workspace rebuilt with `claude --resume`
+      pre-typed (not run). Laptop attaches: `herdr --remote westonstewart-tennes@west-4`
+- [ ] Check Claude is logged in on west-4 (first resume); answer the trust prompts
+- [ ] If good: move the other repos + workspaces the same way (41 more folders)
 - [ ] Pi's SSH key authorized there; `agents.herdr_host: weston@<host>` in config.yaml
 - [ ] Laptop attaches to the same sessions with `herdr --remote`
 - [ ] Voice assistant: consider a stricter permission mode than auto for the truck
