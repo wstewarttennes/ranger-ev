@@ -197,9 +197,14 @@ void loop() {
   }
   motor.move(fabsf(motor.shaft_velocity) > 60 ? 0 : FRAME * torque);
 
-  if (cfg.position != last_reported) {
+  // report on change, and re-announce every second anyway: the host drops position reports
+  // while it's mid-config (so a stale one can't leak into a new screen), and a turn that
+  // landed in that window used to leave the dashboard a click behind until the next turn
+  static uint32_t last_heartbeat = 0;
+  if (cfg.position != last_reported || millis() - last_heartbeat > 1000) {
     Serial.printf("pos %d\n", cfg.position);
     last_reported = cfg.position;
+    last_heartbeat = millis();
     display_position(cfg.position);
   }
 
