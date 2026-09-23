@@ -58,6 +58,12 @@ by-id, rotation 2, agents → west-4. On install day:
 - [ ] USB speakerphone on the hub; pick it as the kiosk's mic/speaker
 - [ ] Later maybe: answers through the Pioneer speakers instead
 
+### 4b. Knob power follows the Pi (Weston, 2026-09-23)
+- [ ] Knob must turn off when the Pi turns off and come back when it boots. Today it's
+      USB-powered from the Pi; a Pi 5 can keep USB powered after shutdown while its supply
+      is still connected. Options: Pi 5 EEPROM `POWER_OFF_ON_HALT=1` (cuts 5V on halt), and/or
+      firmware sleep — screen + motor off when the dashboard goes quiet, wake on host traffic.
+
 ### 5. Later
 - [ ] Lights: wire the menu toggles to the X1 generic outputs (see `manuals/lights.md`)
 - [ ] openpilot: more than a status line
