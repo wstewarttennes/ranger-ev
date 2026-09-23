@@ -1,0 +1,215 @@
+// Screen commands (tab-separated, from the dashboard's serial bridge):
+//   m <title>\t<item>\t<item>...   menu / list: highlight = position
+//   v <title>\t<min>\t<max>        slider: value = min + position, arc gauge
+//   i <title>\t<text>              info text
+//   x <status>                     status line at the bottom ("x" alone clears it)
+#include "display.h"
+
+#include <Arduino_GFX_Library.h>
+#include <vector>
+
+#include "fonts/FreeSans9pt7b.h"
+#include "fonts/FreeSansBold12pt7b.h"
+#include "fonts/FreeSansBold18pt7b.h"
+#include "fonts/FreeSansBold24pt7b.h"
+
+// pins, from the Display_V1.2 / Main_V1.5 schematics + stock firmware
+#define TFT_DC 14
+#define TFT_CS 10
+#define TFT_SCK 11
+#define TFT_MOSI 12
+#define TFT_RST 9
+#define TFT_BL 13
+
+static Arduino_DataBus *bus = new Arduino_ESP32SPI(TFT_DC, TFT_CS, TFT_SCK, TFT_MOSI, GFX_NOT_DEFINED, FSPI);
+static Arduino_GFX *panel = new Arduino_GC9A01(bus, TFT_RST, 0, true /* IPS */);
+static Arduino_Canvas *gfx = new Arduino_Canvas(240, 240, panel);  // draw off-screen, flush once = no flicker
+
+struct Screen {
+  char kind = 'i';
+  String title = "ranger";
+  std::vector<String> items;
+  int32_t min = 0, max = 0;
+  String info = "waiting for dashboard";
+  String status;
+};
+
+static Screen screen;
+static int32_t position = 0;
+static SemaphoreHandle_t mtx;
+static volatile bool dirty = true;
+
+static uint16_t C_TEXT, C_MUTED, C_DIM, C_ACCENT, C_STATUS;
+
+static std::vector<String> split(const String &s, char sep) {
+  std::vector<String> out;
+  int start = 0;
+  while (true) {
+    int i = s.indexOf(sep, start);
+    if (i < 0) { out.push_back(s.substring(start)); break; }
+    out.push_back(s.substring(start, i));
+    start = i + 1;
+  }
+  return out;
+}
+
+bool display_command(const String &line) {
+  char c = line.length() ? line[0] : 0;
+  if (c != 'm' && c != 'v' && c != 'i' && c != 'x') return false;
+  if (line.length() > 1 && line[1] != ' ') return false;
+  String rest = line.length() > 2 ? line.substring(2) : "";
+  xSemaphoreTake(mtx, portMAX_DELAY);
+  if (c == 'x') {
+    screen.status = rest;
+  } else {
+    std::vector<String> parts = split(rest, '\t');
+    screen.kind = c;
+    screen.title = parts[0];
+    screen.items.clear();
+    if (c == 'm') {
+      screen.items.assign(parts.begin() + 1, parts.end());
+    } else if (c == 'v') {
+      screen.min = parts.size() > 1 ? parts[1].toInt() : 0;
+      screen.max = parts.size() > 2 ? parts[2].toInt() : 0;
+    } else {
+      screen.info = parts.size() > 1 ? parts[1] : "";
+    }
+  }
+  xSemaphoreGive(mtx);
+  dirty = true;
+  return true;
+}
+
+void display_position(int32_t pos) {
+  position = pos;
+  dirty = true;
+}
+
+// ---- drawing ----
+
+static uint16_t textWidth(const String &s, const GFXfont *f) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  gfx->setFont(f);
+  gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
+  return w;
+}
+
+// biggest font that fits `max_w`; falls back to the smallest and lets it clip
+static const GFXfont *fit(const String &s, uint16_t max_w, std::initializer_list<const GFXfont *> fonts) {
+  const GFXfont *last = nullptr;
+  for (const GFXfont *f : fonts) {
+    last = f;
+    if (textWidth(s, f) <= max_w) return f;
+  }
+  return last;
+}
+
+static void centered(const String &s, int16_t baseline, const GFXfont *f, uint16_t color) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  gfx->setFont(f);
+  gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
+  gfx->setTextColor(color);
+  gfx->setCursor(120 - (int16_t)w / 2 - x1, baseline);
+  gfx->print(s);
+}
+
+static void drawMenu(const Screen &s, int32_t pos) {
+  centered(s.title, 50, &FreeSans9pt7b, C_MUTED);
+  int32_t n = s.items.size();
+  if (n == 0) {
+    centered("nothing here", 128, &FreeSansBold12pt7b, C_MUTED);
+    return;
+  }
+  pos = constrain(pos, 0, n - 1);
+  if (pos > 0) {
+    const String &prev = s.items[pos - 1];
+    centered(prev, 92, fit(prev, 170, {&FreeSans9pt7b}), C_DIM);
+  }
+  const String &cur = s.items[pos];
+  centered(cur, 134, fit(cur, 200, {&FreeSansBold18pt7b, &FreeSansBold12pt7b, &FreeSans9pt7b}), C_TEXT);
+  if (pos < n - 1) {
+    const String &next = s.items[pos + 1];
+    centered(next, 176, fit(next, 170, {&FreeSans9pt7b}), C_DIM);
+  }
+  // where you are in the list: a short arc on the right edge with a marker
+  if (n > 1) {
+    const float span = 40, a0 = -span;
+    gfx->fillArc(120, 120, 112, 116, a0, span, C_DIM);
+    float a = a0 + 2 * span * pos / (n - 1);
+    gfx->fillArc(120, 120, 109, 119, a - 4, a + 4, C_ACCENT);
+  }
+}
+
+static void drawSlider(const Screen &s, int32_t pos) {
+  int32_t value = constrain(s.min + pos, s.min, s.max);
+  float frac = s.max > s.min ? float(value - s.min) / float(s.max - s.min) : 0;
+  const float start = 135, sweep = 270;  // gap at the bottom
+  gfx->fillArc(120, 120, 104, 116, start, start + sweep, C_DIM);
+  if (frac > 0) gfx->fillArc(120, 120, 104, 116, start, start + sweep * frac, C_ACCENT);
+  centered(s.title, 84, &FreeSans9pt7b, C_MUTED);
+  centered(String(value), 146, &FreeSansBold24pt7b, C_TEXT);
+}
+
+static void drawInfo(const Screen &s) {
+  centered(s.title, 70, &FreeSans9pt7b, C_MUTED);
+  // word-wrap into lines that fit the circle
+  std::vector<String> lines;
+  String line;
+  for (const String &word : split(s.info, ' ')) {
+    String tryLine = line.length() ? line + " " + word : word;
+    if (line.length() && textWidth(tryLine, &FreeSansBold12pt7b) > 190) {
+      lines.push_back(line);
+      line = word;
+    } else {
+      line = tryLine;
+    }
+  }
+  if (line.length()) lines.push_back(line);
+  int16_t y = 128 - (int16_t(lines.size()) - 1) * 14;
+  for (const String &l : lines) {
+    centered(l, y, &FreeSansBold12pt7b, C_TEXT);
+    y += 28;
+  }
+}
+
+static void draw(const Screen &s, int32_t pos) {
+  gfx->fillScreen(0);
+  switch (s.kind) {
+    case 'm': drawMenu(s, pos); break;
+    case 'v': drawSlider(s, pos); break;
+    default: drawInfo(s); break;
+  }
+  if (s.status.length()) centered(s.status, 208, fit(s.status, 150, {&FreeSans9pt7b}), C_STATUS);
+  gfx->flush();
+}
+
+static void displayTask(void *) {
+  for (;;) {
+    if (dirty) {
+      dirty = false;
+      xSemaphoreTake(mtx, portMAX_DELAY);
+      Screen s = screen;
+      xSemaphoreGive(mtx);
+      draw(s, position);
+    }
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
+}
+
+void display_begin() {
+  mtx = xSemaphoreCreateMutex();
+  gfx->begin(40000000);
+  C_TEXT = gfx->color565(0xe8, 0xe8, 0xf0);
+  C_MUTED = gfx->color565(0x88, 0x88, 0xaa);
+  C_DIM = gfx->color565(0x3a, 0x3a, 0x50);
+  C_ACCENT = gfx->color565(0x44, 0x8a, 0xff);
+  C_STATUS = gfx->color565(0xff, 0x91, 0x00);
+  gfx->fillScreen(0);
+  gfx->flush();
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+  // core 0: the motor loop owns core 1, a ~20ms flush there would make the detents stutter
+  xTaskCreatePinnedToCore(displayTask, "display", 8192, nullptr, 1, nullptr, 0);
+}

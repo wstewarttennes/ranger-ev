@@ -17,3 +17,7 @@ venv/
 
 # OS
 .DS_Store
+
+# SmartKnob: PlatformIO build output + the 16MB stock-firmware flash dump (kept locally, not in git)
+smartknob/firmware/.pio/
+smartknob/backup/*.bin
