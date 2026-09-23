@@ -3,6 +3,7 @@
 //   v <title>\t<min>\t<max>        slider: value = min + position, arc gauge
 //   i <title>\t<text>              info text
 //   x <status>                     status line at the bottom ("x" alone clears it)
+//   r <0-3>                        rotate the screen 0/90/180/270° to match how the knob is mounted
 #include "display.h"
 
 #include <Arduino_GFX_Library.h>
@@ -38,6 +39,7 @@ static Screen screen;
 static int32_t position = 0;
 static SemaphoreHandle_t mtx;
 static volatile bool dirty = true;
+static volatile uint8_t rotation = 0, applied_rotation = 0;
 
 static uint16_t C_TEXT, C_MUTED, C_DIM, C_ACCENT, C_STATUS;
 
@@ -55,9 +57,14 @@ static std::vector<String> split(const String &s, char sep) {
 
 bool display_command(const String &line) {
   char c = line.length() ? line[0] : 0;
-  if (c != 'm' && c != 'v' && c != 'i' && c != 'x') return false;
+  if (c != 'm' && c != 'v' && c != 'i' && c != 'x' && c != 'r') return false;
   if (line.length() > 1 && line[1] != ' ') return false;
   String rest = line.length() > 2 ? line.substring(2) : "";
+  if (c == 'r') {
+    rotation = constrain(rest.toInt(), 0, 3);   // applied by the draw task (it owns the canvas)
+    dirty = true;
+    return true;
+  }
   xSemaphoreTake(mtx, portMAX_DELAY);
   if (c == 'x') {
     screen.status = rest;
@@ -175,6 +182,10 @@ static void drawInfo(const Screen &s) {
 }
 
 static void draw(const Screen &s, int32_t pos) {
+  if (applied_rotation != rotation) {
+    applied_rotation = rotation;
+    gfx->setRotation(applied_rotation);
+  }
   gfx->fillScreen(0);
   switch (s.kind) {
     case 'm': drawMenu(s, pos); break;
