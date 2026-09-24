@@ -42,7 +42,13 @@ by-id, rotation 2, agents → west-4. On install day:
       sessions + prefs/skills/hook copied, herdr `ftf` workspace rebuilt with `claude --resume`
       pre-typed (not run). Laptop attaches: `herdr --remote westonstewart-tennes@west-4`
 - [ ] Check Claude is logged in on west-4 (first resume); answer the trust prompts
-- [ ] If good: move the other repos + workspaces the same way (41 more folders)
+- [x] Wave 1 (2026-09-23): 26 projects + 31 workspaces + 51 Claude sessions moved (resume
+      pre-typed). Deps rebuilt from the laptop's installs (npm ci; venvs via uv + pip freeze,
+      python 3.14). Laptop folders renamed *.moved-to-west-4, laptop workspaces closed
+- [ ] food: 4 laptop LaunchAgents (HA sync/inbody/monitor/foodlib deploy) need
+      ~/.config/homeassistant/credentials.env on west-4 — Weston to copy; west-4 copy parked
+      at ~/dev/food.not-yet-moved
+- [ ] Wave 2: goblin (local servers/MCP), then ranger; retire laptop ftf (still open there)
 - [x] `agents.herdr_host: westonstewart-tennes@west-4` in the Pi's config.yaml (Pi key: see §1)
 - [ ] Laptop attaches to the same sessions with `herdr --remote`
 - [ ] Voice assistant: consider a stricter permission mode than auto for the truck
