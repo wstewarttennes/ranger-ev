@@ -78,7 +78,14 @@ feed gets a fuse. Nothing here touches the HV pack.
 ## B. Remote start (ESP32-driven)
 
 ### B1. Check the on/off button (5 min, before buying/soldering anything else)
-1. Find the two wires on the truck's on/off button.
+The button feeds the **blue 12V latching relay module** (GODIYMODULES "bistable / touch",
+bought Jun 2026): the little 8-pin chip is the flip-flop, the white 3-pin plug is the
+external trigger, and it's **low-level trigger** (pull the trigger pin to the board's GND
+for a moment = toggle). The button almost certainly sits on that plug. So the ESP32 just
+pulls the same trigger pin to GND through a PC817, and the board stays the one thing that
+knows the state. The trigger current is a few mA, so a PC817 is plenty.
+1. Find the two wires on the truck's on/off button (they should run to the blue board's
+   white trigger plug: trigger pin + GND).
 2. Multimeter on **DC volts** across the two button wires with the truck off: note the voltage.
 3. Multimeter on **DC amps** (10A socket first, then mA if tiny) across the same two wires:
    that's the current the button switches when pressed. The truck may turn on, that's fine.
