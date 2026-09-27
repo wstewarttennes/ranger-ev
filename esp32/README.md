@@ -47,7 +47,7 @@ Then:
 esphome run ranger-esp32.yaml
 ```
 
-It'll show up in HA (ESPHome integration auto-discovers) as device **Ranger ESP32**
+It'll show up in HA (ESPHome integration auto-discovers) as device **Ranger** (friendly_name, which is why the ids are `ranger_*`)
 with: `switch.ranger_power`, `binary_sensor.ranger_system_on`,
 `binary_sensor.ranger_can_bus_live`, and `sensor.ranger_soc / _pack_voltage /
 _pack_current / _pack_temp`.
@@ -98,3 +98,10 @@ action:
   time" = "wake briefly and snapshot," which is the mode above.
 - Byte layouts pulled from `ranger-dashboard/dbc/thunderstruck_mcu.dbc`
   (0x355 SoC, 0x356 V/I/temp). If those ever move, update the `on_frame` lambdas.
+
+## The button in the HA app
+
+`homeassistant/ranger-card.yaml` is the dashboard card: one big truck button (tap → confirm →
+on/off, it only presses when the state needs to change) plus on / charge / charging / CAN.
+Paste it via Edit dashboard → Add card → Manual. On the iPhone you can also add
+`switch.ranger_power` as an HA widget or Control Center control for one-tap start.

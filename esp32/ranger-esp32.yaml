@@ -12,7 +12,7 @@
 
 esphome:
   name: ranger-esp32
-  friendly_name: Ranger ESP32
+  friendly_name: Ranger   # HA prefixes entity ids with this: switch.ranger_power, sensor.ranger_soc ...
 
 esp32:
   board: esp32dev
@@ -83,7 +83,7 @@ switch:
     restore_mode: ALWAYS_OFF
 
   - platform: template
-    name: "Ranger Power"
+    name: "Power"
     id: ranger_power
     lambda: 'return id(system_on).state;'
     turn_on_action:
@@ -113,7 +113,7 @@ script:
 binary_sensor:
   - platform: gpio
     id: system_on
-    name: "Ranger System On"
+    name: "System On"
     pin:
       number: GPIO25
       mode:
@@ -127,14 +127,14 @@ binary_sensor:
   # Bus liveness — flips off if no frame for 5s (truck asleep).
   - platform: template
     id: bus_seen
-    name: "Ranger CAN Bus Live"
+    name: "CAN Bus Live"
     filters:
       - delayed_off: 5s
 
   # Charging — set from the 0x356 lambda (pack current < -0.5A into pack).
   - platform: template
     id: charging
-    name: "Ranger Charging"
+    name: "Charging"
     device_class: battery_charging
     filters:
       - delayed_off: 10s      # ride through brief current dips
@@ -142,35 +142,35 @@ binary_sensor:
 sensor:
   - platform: template
     id: soc
-    name: "Ranger SoC"
+    name: "SoC"
     unit_of_measurement: "%"
     device_class: battery
     state_class: measurement
     accuracy_decimals: 0
   - platform: template
     id: pack_voltage
-    name: "Ranger Pack Voltage"
+    name: "Pack Voltage"
     unit_of_measurement: "V"
     device_class: voltage
     state_class: measurement
     accuracy_decimals: 1
   - platform: template
     id: pack_current
-    name: "Ranger Pack Current"
+    name: "Pack Current"
     unit_of_measurement: "A"
     device_class: current
     state_class: measurement
     accuracy_decimals: 1
   - platform: template
     id: pack_temp
-    name: "Ranger Pack Temp"
+    name: "Pack Temp"
     unit_of_measurement: "°C"
     device_class: temperature
     state_class: measurement
     accuracy_decimals: 1
   - platform: template
     id: pack_power
-    name: "Ranger Pack Power"
+    name: "Pack Power"
     unit_of_measurement: "W"
     device_class: power
     state_class: measurement

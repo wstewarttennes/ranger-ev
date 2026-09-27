@@ -1,0 +1,28 @@
+# Home Assistant card: the truck's remote start button.
+# Add to any dashboard: Edit dashboard -> + Add card -> Manual -> paste this.
+# Entities come from the ESP32 (ranger-esp32.yaml). They show "unavailable" until it's flashed + wired.
+type: vertical-stack
+cards:
+  - type: button
+    entity: switch.ranger_power
+    name: Ranger
+    icon: mdi:truck
+    show_state: true
+    icon_height: 90px
+    tap_action:
+      action: toggle
+      confirmation:
+        text: Turn the truck on / off?
+    hold_action:
+      action: more-info
+  - type: glance
+    show_name: true
+    entities:
+      - entity: binary_sensor.ranger_system_on
+        name: "On"
+      - entity: sensor.ranger_soc
+        name: Charge
+      - entity: binary_sensor.ranger_charging
+        name: Charging
+      - entity: binary_sensor.ranger_can_bus_live
+        name: CAN
