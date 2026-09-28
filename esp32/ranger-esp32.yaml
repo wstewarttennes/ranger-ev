@@ -31,10 +31,32 @@ ota:
     password: !secret ota_password
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
-  # optional static IP / fast_connect help if the truck wifi is flaky
-  fast_connect: true
+  # same order as the Pi: home first, the truck's Verizon hotspot last. Joins the most
+  # preferred one it can see, and reconnects on its own.
+  networks:
+    - ssid: FreshIQ
+      password: !secret wifi_freshiq
+      priority: 3
+    - ssid: GammonNet
+      password: !secret wifi_gammonnet
+      priority: 2
+    - ssid: Verizon_R6VWHR
+      password: !secret wifi_verizon
+      priority: 1
+  # nothing it knows in range for 1 min: it makes its own "Ranger ESP32" hotspot so a phone
+  # can still reach it (http://192.168.4.1)
+  ap:
+    ssid: Ranger ESP32
+    password: !secret ap_password
+
+captive_portal:
+
+# a local page with the Power button, works without Home Assistant: http://ranger-esp32.local
+web_server:
+  port: 80
+  auth:
+    username: weston
+    password: !secret ota_password
 
 # ---------------------------------------------------------------------------
 # CAN — Thunderstruck battery bus @ 250k.  ESP32 is a MIDDLE node: NO terminator
