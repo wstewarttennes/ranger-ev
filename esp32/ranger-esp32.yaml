@@ -31,8 +31,8 @@ ota:
     password: !secret ota_password
 
 wifi:
-  # same order as the Pi: home first, the truck's Verizon hotspot last. Joins the most
-  # preferred one it can see, and reconnects on its own.
+  # same order as the Pi. Verizon is the home network (reaches the parking spot); FreshIQ
+  # elsewhere. Joins the most preferred one it can see, and reconnects on its own.
   networks:
     - ssid: FreshIQ
       password: !secret wifi_freshiq
