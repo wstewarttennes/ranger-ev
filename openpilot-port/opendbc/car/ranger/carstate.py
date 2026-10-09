@@ -5,6 +5,9 @@ from opendbc.car.ranger.values import DBC
 
 GearShifter = structs.CarState.GearShifter
 
+# motor rpm -> road km/h; keep in step with ranger-dashboard config.yaml display.rpm_to_kmh
+RPM_TO_KMH = 0.0167
+
 # SYSTEM_FLAGS bit positions (from ranger-dashboard/src/state/vehicle.py)
 FLAG_PARK_BRAKE = 1 << 4
 FLAG_PEDAL_BRAKE = 1 << 5
@@ -16,11 +19,14 @@ class CarState(CarStateBase):
     ret = structs.CarState()
 
     # Speed -------------------------------------------------------------------
-    # NOTE the X1's VEHICLE_SPEED is motor_rpm x a fixed ratio -> only correct in
-    # ONE gear on the manual gearbox. For a trustworthy vEgo, feed a
-    # gear-independent source (comma GPS / tailshaft VSS) before phase 2. Kept as
-    # the CAN value here for the read-only phase.
-    v_kmh = abs(cp.vl["HYPER9_STATUS"]["VEHICLE_SPEED"])
+    # NOT the X1's own VEHICLE_SPEED: it's uncalibrated and reads a phantom value
+    # while parked (seen: 40.9 km/h at a standstill, 2026-09-29). Derived from
+    # motor RPM like the dashboard does (ranger-dashboard src/can/hyper9.py,
+    # config display.rpm_to_kmh). Still only right in one gear on the manual
+    # gearbox — a gear-independent source (comma GPS, or a tailshaft VSS) is needed
+    # before phase 2. GPS-logged drives (2026-09-02) confirm 0.0167 fits the usual
+    # driving gear and only undercounts in ~4th, so it's an acceptable stopgap.
+    v_kmh = abs(cp.vl["HYPER9_MOTOR"]["MOTOR_RPM"]) * RPM_TO_KMH
     v_ego_raw = v_kmh / 3.6
     ret.wheelSpeeds.fl = ret.wheelSpeeds.fr = v_ego_raw
     ret.wheelSpeeds.rl = ret.wheelSpeeds.rr = v_ego_raw
