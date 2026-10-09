@@ -6,8 +6,12 @@ reverse switch is useless here. Both light circuits get driven by the **X1's two
 
 | X1 output | K1 pin | Use |
 |---|---|---|
-| Digital Output 1 | **K1-30** (ORG/RED) | regen/decel brake lights (Part 2) |
-| Digital Output 2 | **K1-31** (not in our harness table — may need a pin/wire added) | reverse lights (Part 1) |
+| Digital Output 1 | **K1-30** (ORG/RED) | **reverse lights first** (Part 1) — wire's already there |
+| Digital Output 2 | **K1-31** (not in our harness table — may need a pin/wire added) | regen/decel brake lights later (Part 2) |
+
+**Plan of record (2026-10-09): start reverse on K1-30.** K1-30 already has a wire, K1-31 probably
+needs an Ampseal pin + crimper, and decel lights aren't urgent since regen isn't electrically
+active yet (see "Regen investigation" below). When decel lights happen, they go on K1-31.
 
 Relay coil for each: **K1-10 (+12V out) → coil → K1-3x**. The X1 grounds the output to fire the relay.
 
@@ -32,10 +36,10 @@ output does that — it follows the Reverse input directly, independent of the P
     **Reverse** activation condition (Step 4, option B).
 - [ ] Note which one here: ________
 
-### Step 2: Check for a K1-31 wire
-- [ ] Look at the K1 35-pin Ampseal: is there a wire in **pin 31**? Our harness table doesn't list one.
-- [ ] If empty: add an Ampseal terminal + 18 AWG wire into pin 31 (needs the Ampseal crimp/pin).
-      Fallback if that's a pain: swap — put reverse on K1-30 and skip decel lights for now.
+### Step 2: Use the K1-30 wire (ORG/RED)
+- [ ] Find the **ORG/RED** wire in **K1 pin 30** at the X1's 35-pin Ampseal. That's Digital Output 1.
+- [ ] While you're there, look at **pin 31**: wire or empty? If empty, it needs an Ampseal
+      terminal + 18 AWG wire + the Ampseal crimper before decel lights can go on it (later, not now).
 
 ### Step 3: Find the wire to the reverse bulbs
 - [ ] Old auto's neutral-safety/reverse plug may still dangle on the driver-side trans tunnel /
@@ -48,11 +52,11 @@ output does that — it follows the Reverse input directly, independent of the P
 ### Step 4: Wire the relay + configure
 ```
 K1-10 (RED/BLU, +12V out) → relay 86
-K1-31 (Digital Out 2)     → relay 85
+K1-30 (ORG/RED, Digital Out 1) → relay 85
 12V SWITCHED bus → 10A fuse → relay 30
 relay 87 → reverse bulb wire
 ```
-- [ ] SmartView: Configure → System → **Generic Outputs** → pick function → **Digital Output 2**
+- [ ] SmartView: Configure → System → **Generic Outputs** → pick function → **Digital Output 1**
   - **option A** (K1-6 is live): Lights function, Activation Switch = **Digital Input 3 [K1-6]**
   - **option B** (no K1-6): Alarm function, Activation Condition = **Reverse** only
 - [ ] Save, re-archive clone.
@@ -60,7 +64,7 @@ relay 87 → reverse bulb wire
 ### Step 5: Test
 - [ ] Key on, select R (no throttle) → reverse lights on immediately.
 - [ ] Select D / N → off. Key off → off.
-- [ ] No AL36 fault in SmartView.
+- [ ] No AL35 fault in SmartView.
 
 ### Dashboard R/D without throttle (separate fix, same session)
 Right now the dash gear only shows R/D once the motor spins — it falls back to signed RPM
@@ -78,7 +82,7 @@ To make it instant:
 
 ## Part 2 — Brake lights on regen
 
-The X1 has a built-in decel lights output: **K1-30 (ORG/RED)**. It can't drive bulbs directly,
+The X1 has a built-in decel lights output. Reverse took **K1-30**, so decel goes on **K1-31** (Digital Output 2 — add the Ampseal pin + wire first). It can't drive bulbs directly,
 so it switches a small relay.
 
 ### ⚠️ Gotcha: brake + turn share the same rear bulb
@@ -95,7 +99,7 @@ turn signal switch still does its job.
 Standard 12V automotive relay (Bosch-style, 30/87/85/86).
 ```
 K1-10 (RED/BLU, X1 +12V out) → relay 86
-K1-30 (ORG/RED, decel out)   → relay 85
+K1-31 (Digital Out 2, decel) → relay 85
 12V SWITCHED bus → 5–10A fuse → relay 30
 relay 87 → diode (1N5400, stripe toward brake wire) → brake switch OUTPUT wire
 ```
@@ -103,8 +107,8 @@ relay 87 → diode (1N5400, stripe toward brake wire) → brake switch OUTPUT wi
 - [ ] 18–20 AWG is fine for the coil side; 16–18 AWG for 30/87.
 
 ### Step 3: Enable the output in SmartView
-- [ ] Configure → System → **Generic Outputs** → function **Deceleration Lights** → **Digital Output 1** (manual p.34–35).
-- [ ] Only do this AFTER the relay is wired (else blocking fault AL35).
+- [ ] Configure → System → **Generic Outputs** → function **Deceleration Lights** → **Digital Output 2** (manual p.34–35).
+- [ ] Only do this AFTER the relay is wired (else blocking fault AL36).
 - [ ] Look for a regen threshold so light lift-off drag doesn't flash the brake lights constantly.
 - [ ] Save + re-archive the clone.
 
@@ -126,5 +130,5 @@ Ways to settle it:
 - [ ] **SmartView Monitor while driving** (passenger holds laptop): profile H, lift off at ~30 mph,
       watch battery/DC current. Negative = real regen.
 - [ ] **DC clamp meter** on a pack cable, same test.
-- [ ] **Decel relay** (Part 2): X1 only fires K1-30 when regenerating. Clicks on lift-off = strong evidence.
+- [ ] **Decel relay** (Part 2): X1 only fires K1-31 when regenerating. Clicks on lift-off = strong evidence.
 - [ ] Next time the Pi's on: `curl http://ranger:8088/api/regen` → `regen_seen`, `most_negative_kw`.
