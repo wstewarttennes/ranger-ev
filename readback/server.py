@@ -1,0 +1,792 @@
+"""Readback: hear what your Claude Code agents said.
+
+Every Claude session on this machine posts to /hook when it finishes a turn (Stop) or
+needs you (Notification) -- see hook.sh. We pull the agent's final reply out of the
+session transcript, boil it down to 1-3 spoken sentences with `claude -p --model haiku`
+(runs on the logged-in subscription, no API key), and keep a feed.
+
+Clients (the phone web app in static/, the truck dashboard, an iOS Shortcut) read the feed:
+  GET  /api/feed                  recent items + settings
+  GET  /api/events                server-sent events: {"type": "item"|"settings", ...}
+  GET  /api/next?format=text      every unheard item as one spoken paragraph, marks them heard
+                                  (for an iOS Shortcut: Get Contents of URL -> Speak Text)
+  POST /api/heard   {"ids": [...]}
+  GET/POST /api/settings          {"mode": "off"|"read"|"talk", "muted": [project, ...]}
+                                  off = quiet until asked, read = read each new answer aloud,
+                                  talk = read it, then listen for your answer (phone + truck)
+  POST /api/reply   {"text"}      answer the last thing /api/next read (the iOS Shortcut's
+                                  Dictate Text step) -> {"spoken": "Sent to goblin."}
+  POST /api/transcribe            audio (audio/mp4 from iOS, audio/webm) -> {"text"}, via the
+                                  whisper server on west-4 (ranger-dashboard/stt-server)
+  POST /api/send    {"session_id", "text"}   types it into that Claude session + Enter (herdr)
+  POST /api/answer  {"session_id", "choice": "yes"|"always"|"no"}   answers a permission prompt
+  GET  /api/tts?text=...          that text in a natural voice (Kokoro, local), audio/wav
+  POST /api/log     {...}         the phone/kiosk reporting what the voice loop did (for debugging)
+
+stdlib only. Listens on localhost; `tailscale serve` puts it on the tailnet over HTTPS.
+Run by the dev.ranger.readback LaunchAgent.
+"""
+import json
+import logging
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import hashlib
+import io
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+HOST = os.environ.get("READBACK_HOST", "127.0.0.1")
+PORT = int(os.environ.get("READBACK_PORT", "8095"))
+DATA = Path(os.environ.get("READBACK_DATA", Path.home() / ".local/share/readback"))
+CLAUDE = os.environ.get("READBACK_CLAUDE", str(Path.home() / ".local/bin/claude"))
+MODEL = os.environ.get("READBACK_MODEL", "haiku")
+STATIC = Path(__file__).parent / "static"
+KEEP = 300                 # feed items kept on disk
+SHORT = 220                # replies this short are read as-is, no summarizing
+MAX_INPUT = 8000           # chars of the reply sent to the summarizer (the end is what matters)
+STT = os.environ.get("READBACK_STT", "")                     # whisper server's /transcribe URL
+HERDR = os.environ.get("READBACK_HERDR", str(Path.home() / ".local/bin/herdr"))
+KOKORO = Path(os.environ.get("READBACK_KOKORO", DATA / "kokoro"))   # kokoro-v1.0.onnx + voices-v1.0.bin
+ELEVEN_MODEL = os.environ.get("READBACK_ELEVEN_MODEL", "eleven_flash_v2_5")   # fast + cheap
+# Chatterbox Turbo on west-4 (free, cloned voices): voices "cb_<name>"
+CHATTERBOX = os.environ.get("READBACK_CHATTERBOX", "http://100.108.41.10:8766")
+VOICES = ("af_heart", "af_bella", "af_nicole", "am_michael", "am_fenrir", "am_puck")
+CHOICE = re.compile(r"^\s*❯\s*1\.\s", re.M)   # a Claude Code choice prompt, cursor on option 1
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
+log = logging.getLogger("readback")
+
+SUMMARY_PROMPT = """Below is the last reply from a coding agent to the developer it works for. \
+It will be read aloud to him, maybe while he's driving. Write what he should hear: 1-3 short \
+sentences, plain spoken words. No markdown, code, file paths, URLs, or numbers he can't use by ear. \
+Start with the gist (what got done, what it found, or what went wrong), not a label for it. If it \
+asks him a question or needs his approval, end with exactly what it needs. Casual is fine. \
+Output only the sentences.
+
+What he asked:
+{prompt}
+
+The agent's reply:
+{reply}"""
+
+lock = threading.Lock()
+items: list[dict] = []
+MODES = ("off", "read", "talk")
+settings = {"mode": "off", "muted": [], "voice": "af_heart", "speed": 1.05}
+last_read: dict | None = None   # the newest item /api/next handed out: what /api/reply answers
+listeners: list[queue.Queue] = []
+jobs: queue.Queue = queue.Queue()
+
+
+# ---- storage --------------------------------------------------------------------------
+def load():
+    global items, settings
+    DATA.mkdir(parents=True, exist_ok=True)
+    try:
+        items = json.loads((DATA / "feed.json").read_text())
+    except Exception:
+        items = []
+    try:
+        saved = json.loads((DATA / "settings.json").read_text())
+        if "auto_read" in saved and "mode" not in saved:      # the first version's on/off switch
+            saved["mode"] = "read" if saved["auto_read"] else "off"
+        settings.update({k: saved[k] for k in ("mode", "muted", "voice", "speed") if k in saved})
+    except Exception:
+        pass
+
+
+def save():
+    tmp = DATA / "feed.json.tmp"
+    tmp.write_text(json.dumps(items[-KEEP:]))
+    tmp.replace(DATA / "feed.json")
+    (DATA / "settings.json").write_text(json.dumps(settings))
+
+
+def broadcast(msg: dict):
+    for q in list(listeners):
+        q.put(msg)
+
+
+# ---- transcripts ----------------------------------------------------------------------
+def _text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def last_turn(transcript_path: str) -> tuple[str, str]:
+    """(what the user asked, everything the agent said since) for the latest turn."""
+    try:
+        lines = Path(transcript_path).read_text(errors="replace").splitlines()
+    except Exception:
+        return "", ""
+    said: list[str] = []
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("isSidechain"):
+            continue
+        msg = d.get("message") or {}
+        if d.get("type") == "assistant":
+            t = _text_of(msg.get("content"))
+            if t.strip():
+                said.append(t.strip())
+        elif d.get("type") == "user" and not d.get("isMeta"):
+            content = msg.get("content")
+            # tool results come back as user messages; a real prompt has text in it
+            if isinstance(content, list) and any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                continue
+            prompt = _text_of(content).strip()
+            if prompt and not prompt.startswith("<"):
+                return prompt, "\n\n".join(reversed(said))
+    return "", "\n\n".join(reversed(said))
+
+
+def plain(text: str) -> str:
+    """Markdown-ish text -> something a speech engine won't trip over."""
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", "a link", text)
+    text = re.sub(r"[*_#>|]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def haiku(body: str) -> str:
+    out = subprocess.run(
+        [CLAUDE, "-p", "--model", MODEL, "--no-session-persistence"],
+        input=body, capture_output=True, text=True, timeout=90, cwd=DATA,
+        env={**os.environ, "READBACK_SKIP": "1"},   # don't let this session feed itself
+    )
+    text = plain(out.stdout)
+    if out.returncode != 0 or not text:
+        raise RuntimeError(f"rc={out.returncode}: {out.stderr[-300:]}")
+    return text
+
+
+PROMPT_PROMPT = """This is the bottom of a coding agent's terminal, stopped and waiting on the \
+developer. Write what he should hear, plain spoken words, no paths or flags unless they matter:
+- If it's asking permission to do something: ONE short sentence on what it wants to do (the \
+actual command or change), ending with "Yes or no?".
+- If it's asking him a question with options: the question in one short sentence, then the \
+options numbered out loud ("One, ... Two, ..."), a few words each.
+Output only that.
+
+{screen}"""
+
+OPTION = re.compile(r"^\s*(?:❯\s*)?(\d+)\.\s+(.+?)\s*$", re.M)
+
+
+def read_prompt(session_id: str) -> tuple[str, list[str]] | None:
+    """(screen, option labels) of a choice prompt the session is waiting on, else None."""
+    p = pane_info(session_id)
+    if p is None or p.get("agent_status") != "blocked":   # waiting on you, per herdr
+        return None
+    # recent, not just visible: a long command pushes its description off the top
+    screen = herdr("pane", "read", p["pane_id"], "--source", "recent", "--lines", "150")
+    bottom = "\n".join(screen.rstrip().splitlines()[-25:])
+    if not CHOICE.search(bottom):                  # a live prompt sits at the bottom, not in history
+        return None
+    tail = bottom[CHOICE.search(bottom).start():]      # options from the cursor's list down
+    options = []
+    for n, label in OPTION.findall(tail):
+        if int(n) != len(options) + 1:
+            break
+        options.append(label.strip(" │|"))
+    return screen, options
+
+
+VERBS = {"bash command": "run a command", "edit file": "edit a file", "create file": "create a file",
+         "write file": "write a file", "read file": "read a file", "fetch": "fetch a web page"}
+
+
+def permission_line(screen: str, options: list[str]) -> str | None:
+    """A permission prompt already says what it wants in plain words: the description under
+    a Bash command ("Check readback log"), or the question itself ("Do you want to make this
+    edit to voice.js?"). Read that straight off the screen -- no model, no wait. None = can't
+    tell (a question with options, or an odd layout: haiku reads those)."""
+    if not options or not options[0].startswith("Yes"):
+        return None
+    lines = [l.strip() for l in screen.splitlines()]
+    q = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("Do you want")), None)
+    if q is None:
+        return None
+    ask = lines[q].rstrip("?")
+    if ask != "Do you want to proceed":
+        return ask.replace("Do you want to", "Wants to", 1) + ". Yes or no?"
+    # the dialog: from the full-width rule above it down to the question
+    top = next((i for i in range(q - 1, -1, -1) if re.fullmatch(r"[─━]{10,}", lines[i])), None)
+    if top is None:
+        return None
+    block = [l for l in lines[top + 1:q] if l]
+    if not block:
+        return None
+    header, rest = block[0], block[1:]
+    # a Bash command's description sits right above its box; the Tip above it can wrap
+    box = next((i for i, l in enumerate(rest) if re.fullmatch(r"[╌]{10,}", l)), None)
+    if box and not rest[box - 1].startswith("Tip:") and re.search(r"[A-Za-z]{3}", rest[box - 1]):
+        verb = VERBS.get(header.lower(), header.lower())
+        return f"Wants to {verb}: {rest[box - 1].rstrip('.')}. Yes or no?"
+    desc = [l for l in rest
+            if not re.fullmatch(r"[╌─━\-\s]+", l)        # the box around the command
+            and not l.startswith(("│", "Tip:"))
+            and "requires approval" not in l
+            and re.search(r"[A-Za-z]{3}", l)]
+    if not desc:
+        return None
+    verb = VERBS.get(header.lower(), header.lower())
+    return f"Wants to {verb}: {desc[0].rstrip('.')}. Yes or no?"
+
+
+def prompt_question(session_id: str) -> tuple[str, list[str]] | None:
+    """What a waiting prompt asks (permission or a question with options), off the screen."""
+    try:
+        got = read_prompt(session_id)
+    except Exception as e:
+        log.warning("couldn't read the prompt: %s", e)
+        return None
+    if got is None:
+        return None
+    screen, options = got
+    (DATA / "last_prompt.txt").write_text(screen)     # what the parsing below sees (debugging)
+    quick = permission_line(screen, options)
+    if quick:
+        return quick, options
+    lines = screen.rstrip().splitlines()
+    try:
+        return haiku(PROMPT_PROMPT.format(screen="\n".join(lines[-120:]))), options
+    except Exception as e:
+        log.warning("prompt summary failed: %s", e)
+        return None
+
+
+def summarize(prompt: str, reply: str) -> str:
+    said = re.findall(r"^\s*SAY:\s*(.+)$", reply, re.M)   # the truck assistant writes its own
+    if said:
+        return plain(said[-1])
+    if len(plain(reply)) <= SHORT:
+        return plain(reply)
+    body = SUMMARY_PROMPT.format(prompt=prompt[:1500] or "(unknown)", reply=reply[-MAX_INPUT:])
+    try:
+        return haiku(body)
+    except Exception as e:
+        log.warning("summarizer failed: %s", e)
+    # fallback: the first couple of sentences of the reply
+    return " ".join(re.split(r"(?<=[.!?])\s+", plain(reply))[:2])[:400]
+
+
+# ---- hook handling --------------------------------------------------------------------
+def handle_hook(h: dict):
+    event = h.get("hook_event_name", "")
+    if h.get("agent_id"):                       # subagents report to their parent, not to us
+        return
+    cwd = h.get("cwd") or ""
+    project = Path(cwd).name or "agent"
+    if event == "Notification":
+        message = (h.get("message") or "").strip()
+        kind, prompt, reply = "blocked", "", ""
+        time.sleep(0.3)                         # let the prompt finish drawing
+        asked = prompt_question(h.get("session_id", ""))
+        if asked is None and (not message or "waiting for your input" in message.lower()):
+            return                              # the idle nag after a Stop we already read
+        summary, options = asked or (plain(re.sub(r"^Claude\s+", "", message)), [])
+    elif event == "Stop":
+        time.sleep(0.5)                         # let the transcript's last line land
+        prompt, reply = last_turn(h.get("transcript_path", ""))
+        if not reply:
+            reply = h.get("last_assistant_message") or ""
+        if not reply.strip():
+            return
+        kind = "done"
+        summary = summarize(prompt, reply)
+    else:
+        return
+    item = {
+        "id": uuid.uuid4().hex[:12], "ts": time.time(), "kind": kind,
+        "project": project, "cwd": cwd, "session_id": h.get("session_id", ""),
+        "prompt": prompt[:2000], "summary": summary, "text": reply[-20000:], "heard": False,
+        "options": options if kind == "blocked" else [],
+    }
+    with lock:
+        # a new turn supersedes the same session's older unheard ones
+        for old in items:
+            if old["session_id"] == item["session_id"] and not old["heard"]:
+                old["heard"] = True
+        items.append(item)
+        del items[:-KEEP]
+        save()
+    log.info("%s %s: %s", kind, project, summary)
+    broadcast({"type": "item", "item": item})
+    # the audio, ready by the time a phone asks for it (it waits on the same lock if not)
+    threading.Thread(target=tts, args=(spoken(item),), daemon=True).start()
+
+
+def worker():
+    while True:
+        h = jobs.get()
+        try:
+            handle_hook(h)
+        except Exception:
+            log.exception("hook failed")
+
+
+def spoken(item: dict) -> str:
+    s = item["summary"].strip()
+    if not s.endswith((".", "?", "!")):
+        s += "."
+    if item["kind"] == "blocked":
+        return f"{item['project']} {s}" if s.startswith("needs") else f"{item['project']} asks: {s}"
+    return f"{item['project']} says: {s}"
+
+
+# ---- a natural voice (Kokoro, runs here) -----------------------------------------------
+_kokoro = None
+_kokoro_lock = threading.Lock()
+
+
+def eleven_key() -> str:
+    """ElevenLabs API key: env, else ~/.local/share/readback/elevenlabs.key (kept out of git)."""
+    k = os.environ.get("ELEVENLABS_API_KEY", "")
+    if not k:
+        try:
+            k = (DATA / "elevenlabs.key").read_text().strip()
+        except Exception:
+            pass
+    return k
+
+
+def eleven_voices() -> list[dict]:
+    """The account's voices it can actually use, cached for an hour. The free plan only
+    gets the premade ones over the API (library voices + clones answer 402)."""
+    global _eleven_voices
+    if _eleven_voices and time.time() - _eleven_voices[0] < 3600:
+        return _eleven_voices[1]
+    get = lambda path: json.loads(urlopen(Request(f"https://api.elevenlabs.io/v1/{path}",
+                                                  headers={"xi-api-key": eleven_key()}), timeout=10).read())
+    free = get("user/subscription").get("tier") == "free"
+    vs = [{"id": v["voice_id"], "name": v["name"]} for v in get("voices")["voices"]
+          if not free or v.get("category") == "premade"]
+    _eleven_voices = (time.time(), vs)
+    return vs
+
+
+_eleven_voices = None
+
+
+def _eleven(text: str, voice: str) -> bytes:
+    req = Request(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=mp3_44100_128",
+        data=json.dumps({"text": text, "model_id": ELEVEN_MODEL}).encode(),
+        headers={"xi-api-key": eleven_key(), "Content-Type": "application/json"}, method="POST")
+    with urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def _kokoro_wav(text: str, voice: str, speed: float) -> bytes:
+    global _kokoro
+    with _kokoro_lock:
+        if _kokoro is None:
+            from kokoro_onnx import Kokoro
+            _kokoro = Kokoro(str(KOKORO / "kokoro-v1.0.onnx"), str(KOKORO / "voices-v1.0.bin"))
+        samples, rate = _kokoro.create(text, voice=voice, speed=speed, lang="en-us")
+    import soundfile
+    buf = io.BytesIO()
+    soundfile.write(buf, samples, rate, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
+def _chatterbox(text: str, voice: str) -> bytes:
+    with urlopen(f"{CHATTERBOX}/tts?" + urlencode({"text": text, "voice": voice[3:]}), timeout=60) as r:
+        return r.read()
+
+
+def chatterbox_voices() -> list[dict]:
+    try:
+        with urlopen(f"{CHATTERBOX}/voices", timeout=3) as r:
+            return [{"id": "cb_" + n, "name": f"{n.title()} (free, west-4)"} for n in json.loads(r.read())]
+    except Exception:
+        return []
+
+
+def tts(text: str) -> tuple[bytes, str] | None:
+    """(audio, content type) of `text`, cached on disk. The picked voice: Chatterbox on west-4
+    (cb_*), ElevenLabs (with a key), or Kokoro (local, af_*/am_*). None = nothing worked
+    (clients fall back to the browser's own voice)."""
+    text = text[:2000]
+    voice = settings.get("voice") or "af_heart"
+    speed = float(settings.get("speed") or 1.05)
+    engine = ("chatterbox" if voice.startswith("cb_") else "kokoro" if voice.startswith(("af_", "am_"))
+              else "eleven" if eleven_key() else "kokoro")
+    if engine == "kokoro" and not voice.startswith(("af_", "am_")):
+        voice = "af_heart"
+    key = hashlib.sha1(f"{voice}|{speed}|{ELEVEN_MODEL if engine == 'eleven' else ''}|{text}".encode()).hexdigest()
+    ext, ctype = ("mp3", "audio/mpeg") if engine == "eleven" else ("wav", "audio/wav")
+    path = DATA / "tts" / f"{key}.{ext}"
+    with _tts_lock:                 # one at a time: the second asker gets the first one's file
+        if path.exists():
+            return path.read_bytes(), ctype
+        return _make_tts(text, voice, speed, engine, path, ctype)
+
+
+_tts_lock = threading.Lock()
+
+
+def _make_tts(text, voice, speed, engine, path, ctype):
+    try:
+        audio = (_eleven(text, voice) if engine == "eleven" else _chatterbox(text, voice) if engine == "chatterbox"
+                 else _kokoro_wav(text, voice, speed))
+    except Exception as e:
+        log.warning("tts (%s) failed: %s", engine, e)
+        if engine == "kokoro":
+            return None
+        try:                                   # out of credits / west-4 down: the local voice
+            audio, ext, ctype = _kokoro_wav(text, "af_heart", speed), "wav", "audio/wav"
+            path = path.with_suffix(".wav")
+        except Exception:
+            return None
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(audio)
+    return audio, ctype
+
+
+def prune_tts():
+    """Cached audio older than a week goes."""
+    cutoff = time.time() - 7 * 86400
+    for f in (DATA / "tts").glob("*.*"):
+        if f.stat().st_mtime < cutoff:
+            f.unlink(missing_ok=True)
+
+
+# ---- talking back (voice mode) --------------------------------------------------------
+def transcribe(audio: bytes, ctype: str) -> str:
+    if not STT:
+        raise RuntimeError("no speech-to-text server (READBACK_STT)")
+    req = Request(STT, data=audio, headers={"Content-Type": ctype}, method="POST")
+    with urlopen(req, timeout=30) as r:
+        return json.loads(r.read()).get("text", "").strip()
+
+
+def herdr(*args: str) -> str:
+    out = subprocess.run([HERDR, *args], capture_output=True, text=True, timeout=10)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or f"herdr {args[0]} failed")
+    return out.stdout
+
+
+def pane_info(session_id: str) -> dict | None:
+    """herdr knows which Claude session runs in which pane (and whether it's blocked)."""
+    panes = json.loads(herdr("pane", "list"))["result"]["panes"]
+    for p in panes:
+        if (p.get("agent_session") or {}).get("value") == session_id:
+            return p
+    return None
+
+
+def pane_for_session(session_id: str) -> str | None:
+    p = pane_info(session_id)
+    return p["pane_id"] if p else None
+
+
+def send_to_session(session_id: str, text: str):
+    pane = pane_for_session(session_id)
+    if pane is None:
+        raise LookupError("that session isn't open anymore")
+    herdr("pane", "send-text", pane, text)
+    herdr("pane", "send-keys", pane, "enter")
+
+
+def yes_no(text: str) -> str | None:
+    """A spoken answer to a permission prompt -> yes / always / no (None = neither).
+    voice.js has the same lists."""
+    t = re.sub(r"[^a-z' ]", "", text.lower()).strip()
+    if len(t.split()) > 4:                 # "okay, but first..." is instructions, not a yes
+        return None
+    if re.search(r"\b(always|don't ask|dont ask)\b", t):
+        return "always"
+    if re.fullmatch(r"(yes|yeah|yep|yup|sure|ok|okay|go|go ahead|do it|approve|allow|yes please)( .*)?", t):
+        return "yes"
+    if re.fullmatch(r"(no|nope|nah|don't|dont|deny|stop|cancel)( .*)?", t):
+        return "no"
+    return None
+
+
+def answer_prompt(session_id: str, choice: str = "", option: int = 0, text: str = "") -> str:
+    """Answer the prompt on that session's screen: "yes" / "always" / "no", an option number,
+    or your own words (declines the prompt and types them in, which is how you tell Claude
+    what to do instead). Checks it's really there first, so a late answer never types into
+    anything else."""
+    got = read_prompt(session_id)
+    if got is None:
+        raise LookupError("it isn't asking anymore")
+    screen, options = got
+    pane = pane_for_session(session_id)
+    if text:
+        herdr("pane", "send-keys", pane, "esc")
+        time.sleep(0.4)
+        herdr("pane", "send-text", pane, text)
+        herdr("pane", "send-keys", pane, "enter")
+        return "your words"
+    if choice == "yes":
+        option = 1
+    elif choice == "always":
+        # "Yes, and don't ask again for ..." / "Yes, and allow access to ..." -- never the one
+        # that switches the session's permission mode
+        option = next((i + 1 for i, o in enumerate(options)
+                       if o.startswith("Yes, and") and "mode" not in o.lower()), 0)
+        if not option:
+            raise LookupError("there's no always option on this one")
+    elif choice == "no":
+        herdr("pane", "send-keys", pane, "esc")
+        return "no"
+    if not 1 <= option <= len(options):
+        raise LookupError(f"there's no option {option}")
+    herdr("pane", "send-keys", pane, *(["down"] * (option - 1)), "enter")   # cursor starts on 1
+    return options[option - 1]
+
+
+def version() -> str:
+    """Changes whenever a file in static/ does (the home-screen app holds on to old code)."""
+    h = hashlib.sha1()
+    for f in sorted(STATIC.iterdir()):
+        h.update(f"{f.name}{f.stat().st_mtime_ns}".encode())
+    return h.hexdigest()[:10]
+
+
+# ---- http -----------------------------------------------------------------------------
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
+         ".json": "application/json", ".webmanifest": "application/manifest+json",
+         ".png": "image/png", ".svg": "image/svg+xml"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send(self, code: int, body, ctype="application/json"):
+        if not isinstance(body, (bytes, str)):
+            body = json.dumps(body)
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if not url.path.startswith(("/api/events", "/api/tts")):
+            log.info("GET %s (%s)", self.path[:80], (self.headers.get("User-Agent") or "")[:60])
+        qs = parse_qs(url.query)
+        if url.path == "/api/feed":
+            with lock:
+                return self.send(200, {"items": items[-100:][::-1], "settings": settings})
+        if url.path == "/api/settings":
+            return self.send(200, settings)
+        if url.path == "/api/next":
+            return self.next_unheard(qs)
+        if url.path == "/api/tts":
+            out = tts(qs.get("text", [""])[0])
+            if out is None:
+                return self.send(503, {"error": "no voice"})
+            return self.send(200, out[0], out[1])
+        if url.path == "/api/prompt":       # is that session still waiting on its prompt?
+            try:
+                open_ = read_prompt(qs.get("session_id", [""])[0]) is not None
+            except Exception:
+                open_ = True                   # can't tell: don't drop it
+            return self.send(200, {"open": open_})
+        if url.path == "/api/voices":
+            voices = chatterbox_voices() + [{"id": v, "name": v.split("_")[1].title() + " (local)"} for v in VOICES]
+            if eleven_key():
+                try:
+                    voices = voices[:-len(VOICES)] + [{"id": v["id"], "name": v["name"] + " (ElevenLabs)"}
+                                                       for v in eleven_voices()] + voices[-len(VOICES):]
+                except Exception as e:
+                    log.warning("elevenlabs voices: %s", e)
+            return self.send(200, {"voices": voices})
+        if url.path == "/api/events":
+            return self.events()
+        if url.path == "/api/version":
+            return self.send(200, {"version": version()})
+        name = "index.html" if url.path in ("/", "") else url.path.lstrip("/")
+        f = (STATIC / name).resolve()
+        if f.is_file() and STATIC.resolve() in f.parents:
+            body = f.read_bytes()
+            if f.suffix == ".html":       # the page knows its version; it reloads when that changes
+                body = body.replace(b"__VERSION__", version().encode())
+            return self.send(200, body, TYPES.get(f.suffix, "application/octet-stream"))
+        self.send(404, {"error": "not found"})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if url.path != "/hook":
+            log.info("POST %s (%s)", url.path, (self.headers.get("User-Agent") or "")[:60])
+        if url.path == "/hook":
+            jobs.put(self.body())
+            return self.send(200, {"ok": True})
+        if url.path == "/api/transcribe":
+            audio = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                text = transcribe(audio, self.headers.get("Content-Type", "audio/webm"))
+            except Exception as e:
+                log.warning("transcribe failed: %s", e)
+                return self.send(502, {"error": str(e)})
+            return self.send(200, {"text": text})
+        if url.path == "/api/reply":
+            text = (self.body().get("text") or "").strip()
+            it = last_read
+            if not text:
+                return self.send(200, {"spoken": "Didn't catch anything, nothing sent."})
+            if it is None:
+                return self.send(200, {"spoken": "Nothing to answer yet."})
+            if it["kind"] == "blocked":
+                choice = yes_no(text)
+                try:
+                    answer_prompt(it["session_id"], choice or "", text="" if choice else text)
+                except Exception as e:
+                    return self.send(200, {"spoken": f"Couldn't answer {it['project']}: {e}."})
+                return self.send(200, {"spoken": f"Told {it['project']} {choice or 'that'}."})
+            try:
+                send_to_session(it["session_id"], text)
+            except Exception as e:
+                return self.send(200, {"spoken": f"Couldn't send that to {it['project']}: {e}."})
+            log.info("reply to %s: %s", it["project"], text)
+            return self.send(200, {"spoken": f"Sent to {it['project']}."})
+        if url.path == "/api/log":
+            log.info("client: %s", json.dumps(self.body())[:500])
+            return self.send(200, {"ok": True})
+        if url.path == "/api/answer":
+            b = self.body()
+            try:
+                done = answer_prompt(b.get("session_id", ""), b.get("choice", ""),
+                                     int(b.get("option") or 0), (b.get("text") or "").strip())
+            except LookupError as e:
+                return self.send(409, {"error": str(e)})
+            except Exception as e:
+                log.warning("answer failed: %s", e)
+                return self.send(502, {"error": str(e)})
+            log.info("answered %s: %s", b.get("session_id", "")[:8], done)
+            return self.send(200, {"ok": True})
+        if url.path == "/api/send":
+            b = self.body()
+            text = (b.get("text") or "").strip()
+            if not text or not b.get("session_id"):
+                return self.send(400, {"error": "session_id and text needed"})
+            try:
+                send_to_session(b["session_id"], text)
+            except LookupError as e:
+                return self.send(404, {"error": str(e)})
+            except Exception as e:
+                log.warning("send failed: %s", e)
+                return self.send(502, {"error": str(e)})
+            log.info("sent to %s: %s", b["session_id"][:8], text)
+            return self.send(200, {"ok": True})
+        if url.path == "/api/heard":
+            ids = set(self.body().get("ids") or [])
+            with lock:
+                for it in items:
+                    if it["id"] in ids:
+                        it["heard"] = True
+                save()
+            broadcast({"type": "heard", "ids": list(ids)})
+            return self.send(200, {"ok": True})
+        if url.path == "/api/settings":
+            b = self.body()
+            with lock:
+                if b.get("mode") in MODES:
+                    settings["mode"] = b["mode"]
+                if isinstance(b.get("muted"), list):
+                    settings["muted"] = [str(m) for m in b["muted"]]
+                if isinstance(b.get("voice"), str) and re.fullmatch(r"[A-Za-z0-9_]{2,40}", b["voice"]):
+                    settings["voice"] = b["voice"]     # a local voice or an ElevenLabs voice id
+                if isinstance(b.get("speed"), (int, float)) and 0.7 <= b["speed"] <= 1.5:
+                    settings["speed"] = float(b["speed"])
+                save()
+            broadcast({"type": "settings", "settings": settings})
+            return self.send(200, settings)
+        self.send(404, {"error": "not found"})
+
+    def next_unheard(self, qs):
+        global last_read
+        with lock:
+            new = [it for it in items if not it["heard"] and it["project"] not in settings["muted"]]
+            if qs.get("mark", ["1"])[0] != "0":
+                for it in new:
+                    it["heard"] = True
+                if new:
+                    save()
+        if new:
+            last_read = new[-1]
+            broadcast({"type": "heard", "ids": [it["id"] for it in new]})
+        if qs.get("format", ["json"])[0] == "text":
+            text = " ".join(spoken(it) for it in new) if new else "Nothing new from the agents."
+            return self.send(200, text, "text/plain; charset=utf-8")
+        return self.send(200, {"items": new})
+
+    def events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        q: queue.Queue = queue.Queue()
+        listeners.append(q)
+        try:
+            self.wfile.write(b"retry: 3000\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = q.get(timeout=20)
+                    self.wfile.write(f"data: {json.dumps(msg)}\n\n".encode())
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")   # keeps proxies + Safari from dropping it
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            listeners.remove(q)
+
+
+def main():
+    load()
+    prune_tts()
+    threading.Thread(target=worker, daemon=True).start()
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv.daemon_threads = True
+    log.info("readback on http://%s:%d (data %s)", HOST, PORT, DATA)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

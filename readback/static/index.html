@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Readback</title>
+<meta name="theme-color" content="#0b0b10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Readback">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-512.png">
+<style>
+  :root {
+    --bg: #0b0b10; --card: #15151d; --line: #262633; --text: #ececf3; --dim: #8b8ba0;
+    --green: #4ade80; --red: #f87171; --blue: #60a5fa; --yellow: #facc15;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    padding: env(safe-area-inset-top) 16px calc(env(safe-area-inset-bottom) + 24px);
+  }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 0 10px; }
+  h1 { font-size: 22px; margin: 0; flex: 1; letter-spacing: -0.02em; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--red); }
+  .dot.on { background: var(--green); }
+  .label { font-size: 13px; color: var(--dim); margin: 6px 0 6px; }
+  .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: var(--card);
+           border: 1px solid var(--line); border-radius: 14px; padding: 4px; }
+  .modes button { border: 0; border-radius: 10px; padding: 10px 4px; background: none; color: var(--dim);
+                  font-size: 15px; font-weight: 600; }
+  .modes button.sel { background: var(--blue); color: #08111f; }
+  .hint { font-size: 13px; color: var(--dim); margin: 6px 2px 0; min-height: 2.8em; }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0;
+         border-bottom: 1px solid var(--line); }
+  .row small { color: var(--dim); display: block; font-size: 13px; }
+  .switch { position: relative; width: 52px; height: 32px; flex: none; }
+  .switch input { display: none; }
+  .switch span { position: absolute; inset: 0; background: var(--line); border-radius: 16px; transition: .2s; }
+  .switch span::after { content: ""; position: absolute; top: 3px; left: 3px; width: 26px; height: 26px;
+         border-radius: 50%; background: #fff; transition: .2s; }
+  .switch input:checked + span { background: var(--green); }
+  .switch input:checked + span::after { transform: translateX(20px); }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0 6px; }
+  .big { width: 100%; padding: 18px 8px; font-size: 18px; font-weight: 600;
+         border: 0; border-radius: 16px; background: var(--blue); color: #08111f; }
+  .big.alt { background: var(--card); color: var(--text); border: 1px solid var(--line); }
+  .big.stop { background: var(--red); color: #1f0808; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+  .chip { font-size: 13px; padding: 4px 10px; border-radius: 12px; background: var(--card);
+          border: 1px solid var(--line); color: var(--dim); }
+  .chip b { color: var(--text); font-weight: 500; }
+  .chip a { color: var(--blue); }
+  #feed { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+  .card.new { border-color: var(--blue); }
+  .card.speaking { border-color: var(--green); }
+  .meta { display: flex; gap: 8px; align-items: center; font-size: 13px; color: var(--dim); }
+  .meta .proj { color: var(--text); font-weight: 600; font-size: 15px; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 8px; background: #14361f; color: var(--green); }
+  .tag.blocked { background: #3a1616; color: var(--red); }
+  .meta .when { margin-left: auto; }
+  .sum { margin: 6px 0 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; }
+  .actions button { background: none; border: 0; padding: 4px 0; color: var(--blue); font-size: 14px; }
+  .full { white-space: pre-wrap; font: 13px/1.45 ui-monospace, Menlo, monospace; color: var(--dim);
+          max-height: 50vh; overflow: auto; margin-top: 8px; display: none; overflow-wrap: anywhere; }
+  .card.open .full { display: block; }
+  .empty { color: var(--dim); text-align: center; padding: 40px 0; }
+  #unlock { position: fixed; inset: 0; background: rgba(0,0,0,.8); display: flex; align-items: center;
+            justify-content: center; text-align: center; padding: 32px; font-size: 18px; z-index: 6; }
+  #unlock.hide { display: none; }
+  #voice { position: fixed; inset: 0; background: var(--bg); z-index: 5; display: none; flex-direction: column;
+           align-items: center; justify-content: center; text-align: center;
+           padding: calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 110px); }
+  #voice.on { display: flex; }
+  #voice .ring { width: 140px; height: 140px; border-radius: 50%; border: 6px solid var(--line); margin-bottom: 32px; }
+  #voice.listening .ring { border-color: var(--green); animation: pulse 1.2s ease-in-out infinite; }
+  #voice.reading .ring { border-color: var(--blue); }
+  #voice.sending .ring { border-color: var(--yellow); }
+  #voice .state { font-size: 38px; font-weight: 700; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+  #voice .what { color: var(--dim); font-size: 18px; margin-top: 12px; max-width: 30em; }
+  #voice .exit { position: absolute; bottom: calc(env(safe-area-inset-bottom) + 24px); left: 16px; right: 16px; width: auto; }
+  @keyframes pulse { 50% { transform: scale(1.08); opacity: .7; } }
+</style>
+</head>
+<body>
+<header><h1>Readback</h1><span class="dot" id="conn" title="connection"></span></header>
+
+<div class="label">When an agent answers (everywhere: phone + truck)</div>
+<div class="modes" id="modes">
+  <button data-mode="off">Quiet</button><button data-mode="read">Read it</button><button data-mode="talk">Talk</button>
+</div>
+<div class="hint" id="hint"></div>
+<div class="row">
+  <div>This device talks<small>Off keeps this one quiet; the truck still talks</small></div>
+  <label class="switch"><input type="checkbox" id="local"><span></span></label>
+</div>
+<div class="row">
+  <div>Voice</div>
+  <select id="voicePick" style="font-size:16px;background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:6px 10px"></select>
+</div>
+<div class="chips" id="muted"></div>
+
+<div class="btns">
+  <button class="big" id="talk">Talk now</button>
+  <button class="big alt" id="read">Read new</button>
+</div>
+<div id="feed"></div>
+
+<div id="voice"><div class="ring"></div><div class="state"></div><div class="what"></div>
+  <button class="big stop exit" id="voiceExit">Stop</button></div>
+<div id="unlock">Tap anywhere so this page is allowed to talk</div>
+
+<script src="voice.js?v=__VERSION__"></script>
+<script>
+const $ = s => document.querySelector(s);
+const HINTS = {
+  off: "Quiet. Nothing talks until you hit Talk now (or the knob's Read back).",
+  read: "Each new answer gets read out loud.",
+  talk: "Goes through what's new one at a time and waits for your call: answer it, yes / no on permission prompts, or skip, repeat, more, stop.",
+};
+let items = [], settings = { mode: "off", muted: [] };
+let speaking = null, unlocked = false;
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+let localTalk = store.get("talk", true);
+let VOICE_NAMES = {};   // id -> name, from the server (ElevenLabs voices when there's a key, + local ones)
+fetch("api/voices").then(r => r.json()).then(d => {
+  VOICE_NAMES = Object.fromEntries(d.voices.map(v => [v.id, v.name]));
+  $("#voicePick").innerHTML = "";
+  render();
+}).catch(() => {});
+
+const voice = ReadbackVoice("", {
+  state(title, what, cls) {
+    $("#voice .state").textContent = title;
+    $("#voice .what").textContent = what || "";
+    $("#voice").className = "on " + (cls || "");
+  },
+  done() { $("#voice").className = ""; render(); },
+  heard() { render(); },
+});
+
+// iOS only lets a page talk after a tap
+function unlock() {
+  if (unlocked) return;
+  unlocked = true;
+  $("#unlock").classList.add("hide");
+  voice.unlock();
+  if ("speechSynthesis" in window) speechSynthesis.speak(new SpeechSynthesisUtterance(" "));
+}
+document.addEventListener("click", unlock, { capture: true });
+
+function api(path, body) {
+  return fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify(body) } : {}).then(r => r.json());
+}
+const fresh = () => items.filter(i => !i.heard && !settings.muted.includes(i.project));
+function ago(ts) {
+  const s = Date.now() / 1000 - ts;
+  if (s < 60) return "now";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h";
+  return Math.floor(s / 86400) + "d";
+}
+function esc(s) { return (s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+function render() {
+  document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("sel", b.dataset.mode === settings.mode));
+  $("#hint").textContent = HINTS[settings.mode] || "";
+  $("#local").checked = localTalk;
+  const pick = $("#voicePick");
+  if (!pick.options.length) pick.innerHTML = Object.entries(VOICE_NAMES).map(([k, n]) => `<option value="${k}">${esc(n)}</option>`).join("");
+  pick.value = settings.voice || "af_heart";
+  $("#muted").innerHTML = settings.muted.map(p =>
+    `<span class="chip">muted <b>${esc(p)}</b> · <a data-unmute="${esc(p)}">unmute</a></span>`).join("");
+  const n = fresh().length;
+  $("#talk").textContent = n ? `Talk now (${n})` : "Talk now";
+  if (speaking) { $("#read").textContent = "Stop"; $("#read").className = "big stop"; }
+  else { $("#read").textContent = n ? `Read new (${n})` : "Read new"; $("#read").className = "big alt"; }
+  $("#feed").innerHTML = items.length ? items.map(it => `
+    <div class="card ${it.heard ? "" : "new"} ${speaking && speaking.id === it.id ? "speaking" : ""}" data-id="${it.id}">
+      <div class="meta"><span class="proj">${esc(it.project)}</span>
+        <span class="tag ${it.kind}">${it.kind === "blocked" ? "needs you" : "done"}</span>
+        <span class="when">${ago(it.ts)}</span></div>
+      <p class="sum">${esc(it.summary)}</p>
+      <div class="actions">
+        <button data-act="say">Play</button>
+        <button data-act="reply">${it.kind === "blocked" ? "Answer by voice" : "Reply by voice"}</button>
+        ${it.text ? `<button data-act="full">Full reply</button>` : ""}
+        <button data-act="mute">Mute ${esc(it.project)}</button>
+      </div>
+      <div class="full">${esc(it.text)}</div>
+    </div>`).join("") : `<div class="empty">Nothing yet. When an agent finishes, it shows up here.</div>`;
+}
+
+// ---- just reading (no listening) ------------------------------------------------------
+let readQueue = [];
+function say(list) {
+  readQueue.push(...list);
+  if (!speaking) next();
+}
+async function next() {
+  speaking = readQueue.shift() || null;
+  render();
+  if (!speaking) return;
+  const it = speaking;
+  await voice.speak(voice.spoken(it));
+  if (!it.heard) { it.heard = true; api("api/heard", { ids: [it.id] }); }
+  if (speaking === it) next();
+}
+function stopReading() { readQueue = []; speaking = null; voice.stop(); render(); }
+
+// ---- buttons --------------------------------------------------------------------------
+$("#talk").onclick = () => { stopReading(); voice.unlock(); voice.start(fresh().reverse(), { once: settings.mode !== "talk", greet: true }); };
+$("#read").onclick = () => speaking ? stopReading() : say(fresh().reverse());
+$("#voiceExit").onclick = e => { e.stopPropagation(); voice.stop(true); };
+$("#voice").onclick = () => voice.tap();
+$("#modes").onclick = e => {
+  const mode = e.target.dataset.mode;
+  if (mode) api("api/settings", { mode }).then(s => { settings = s; render(); });
+};
+$("#voicePick").onchange = e => api("api/settings", { voice: e.target.value }).then(s => {
+  settings = s; render(); voice.speak(`Hey, this is ${(VOICE_NAMES[s.voice] || "").replace(/ \(local\)$/, "")}. How does this sound?`);
+});
+$("#local").onchange = e => { localTalk = e.target.checked; store.set("talk", localTalk); if (!localTalk) { stopReading(); voice.stop(true); } };
+$("#muted").onclick = e => {
+  const p = e.target.dataset.unmute;
+  if (p) api("api/settings", { muted: settings.muted.filter(m => m !== p) }).then(s => { settings = s; render(); });
+};
+$("#feed").onclick = e => {
+  const card = e.target.closest(".card"), act = e.target.dataset.act;
+  if (!card || !act) return;
+  const it = items.find(i => i.id === card.dataset.id);
+  if (act === "say") { stopReading(); say([it]); }
+  if (act === "reply") { stopReading(); voice.unlock(); voice.reply(it); }
+  if (act === "full") card.classList.toggle("open");
+  if (act === "mute") api("api/settings", { muted: [...new Set([...settings.muted, it.project])] }).then(s => { settings = s; render(); });
+};
+
+// ---- live updates ---------------------------------------------------------------------
+function arrived(it) {
+  if (settings.muted.includes(it.project) || !localTalk) return;
+  if (voice.on) return voice.incoming(it);
+  if (settings.mode === "talk") voice.start([it]);
+  else if (settings.mode === "read") say([it]);
+}
+function load() {
+  return api("api/feed").then(d => { items = d.items; settings = d.settings; render(); }).catch(() => {});
+}
+// A new version on the server: reload (a home-screen app otherwise keeps running old code)
+const VERSION = "__VERSION__";
+function checkVersion() {
+  api("api/version").then(d => { if (d.version !== VERSION && !voice.on) location.reload(); }).catch(() => {});
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
+setInterval(checkVersion, 60000);
+
+function connect() {
+  const es = new EventSource("api/events");
+  es.onopen = () => { $("#conn").classList.add("on"); load(); checkVersion(); };
+  es.onerror = () => $("#conn").classList.remove("on");
+  es.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === "item") {
+      // the server marks the session's older unheard ones heard; mirror that
+      items.forEach(i => { if (i.session_id === m.item.session_id) i.heard = true; });
+      items = [m.item, ...items].slice(0, 100);
+      render();
+      arrived(m.item);
+    } else if (m.type === "settings") { settings = m.settings; render(); }
+    else if (m.type === "heard") { items.forEach(i => { if (m.ids.includes(i.id)) i.heard = true; }); render(); }
+  };
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+setInterval(render, 30000);   // keep the "5m ago" labels honest
+load(); connect();
+</script>
+</body>
+</html>
