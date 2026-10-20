@@ -22,6 +22,7 @@
   // Short things you say to the loop itself, not to the agent ("can you repeat that",
   // "skip this one"). Anything longer than a few words goes to the agent.
   const COMMANDS = [
+    ["explain", /\b(what do you need|what does it (want|need)|what is it asking|whats it asking|what do you mean|i dont get (it|that)|i didnt get (it|that)|dont understand|didnt understand)\b|^(what|sorry what|wait what)$/],
     ["repeat", /\b(repeat|again|come again|what was that|didn't catch|didnt catch|huh|pardon)\b/],
     ["skip", /\b(skip|next|move on|later|pass)\b/],
     ["more", /\b(more|full (thing|reply|answer)|details|read (it )?all|whole thing)\b/],
@@ -33,6 +34,13 @@
     for (const [k, re] of COMMANDS) if (re.test(t)) return k;
     return null;
   }
+
+  // "thanks" / "cool" / "got it": done with this one, nothing to send (it'd burn an agent turn)
+  const thanks = text => {
+    const t = clean(text);
+    return t.split(" ").length <= 3 &&
+      /^(thanks|thank you|thank u|thx|ty|cool|ok|okay|k|got it|sounds good|nice|great|perfect|awesome|sweet|word|bet|alright|all right)( .*)?$/.test(t);
+  };
 
   // a spoken answer to a permission prompt (server.py yes_no has the same lists)
   // Only a short answer counts: "okay, but first change the header" is instructions, not a yes.
@@ -62,11 +70,13 @@
     return i >= 0 ? i + 1 : 0;
   }
 
+  // which session, out loud and on screen ("truck assistant", "ftf, 91"; the server works it out)
+  const who = it => it.who || it.project || "agent";
+
   function spoken(it) {
     let s = (it.summary || "").trim();
     if (!/[.?!]$/.test(s)) s += ".";
-    if (it.kind === "blocked") return s.startsWith("needs") ? `${it.project} ${s}` : `${it.project} asks: ${s}`;
-    return `${it.project} says: ${s}`;
+    return `${who(it)}: ${s}`;                                  // always says who's talking
   }
 
   function plainText(t) {
@@ -156,7 +166,9 @@
           playing.add(src);
           src.onended = () => playing.delete(src);
         }
-      } catch {}                                     // aborted (cut short) or the stream dropped
+      } catch (e) {                                  // aborted (cut short) or the stream dropped
+        if (!run.cut) log("stream dropped", { got, chars: text.length, message: String(e && e.message || e) });
+      }
       if (run.cut) { stopAll(); return true; }
       if (!got) return false;
       await new Promise(res => {                     // until it's done playing (or cut short)
@@ -170,7 +182,7 @@
     // go one at a time, never while the mic is listening. stop() drops what's still waiting.
     // What was said lately is kept so the same line isn't read twice (knob + feed).
     v.chain = Promise.resolve(); v.gen = 0; v.listening = null; v.recent = [];
-    const key = text => clean(text).replace(/^[a-z0-9-]+ (says|asks) /, "");
+    const key = text => clean(text.replace(/^[^:]{1,40}:\s*/, "")).replace(/^[a-z0-9-]+ (says|asks) /, "");
     function saidRecently(text) {
       const k = key(text), now = Date.now();
       v.recent = v.recent.filter(r => now - r.t < 180000);
@@ -192,7 +204,19 @@
       const run = { cut: false };
       let stopPlay = () => {};
       v.sayDone = () => { run.cut = true; stopPlay(); if (run.stopStream) run.stopStream(); };   // a button press / stop cuts it short
-      if (await sayStream(text, run) || run.cut) { v.sayDone = null; return; }
+      // the stream takes ~1000 chars at most: longer ("more") goes as a few pieces back to back
+      const pieces = [];
+      for (const s of chunks(text)) {
+        if (pieces.length && (pieces[pieces.length - 1] + " " + s).length <= 900) pieces[pieces.length - 1] += " " + s;
+        else pieces.push(s.slice(0, 900));
+      }
+      let streamed = false;
+      for (const p of pieces) {
+        if (run.cut) break;
+        if (!(await sayStream(p, run))) break;
+        streamed = true;
+      }
+      if (streamed || run.cut) { v.sayDone = null; return; }
       const parts = chunks(text);
       let next = audioFor(parts[0]);
       for (let i = 0; i < parts.length && !run.cut; i++) {
@@ -280,7 +304,10 @@
           const rms = Math.sqrt(sum / buf.length), now = Date.now();
           peak = Math.max(peak, rms);
           if (now - t0 < 300) { floor += rms; n++; return; }          // room noise first
-          const loud = rms > Math.max(0.01, (floor / Math.max(n, 1)) * 2.5);
+          // a quiet room needs 2.5x its noise; a loud cab (road noise ~0.15) only 1.5x, or
+          // speech never clears the bar and it times out waiting for you
+          const f = floor / Math.max(n, 1);
+          const loud = rms > Math.max(0.01, f * (f > 0.05 ? 1.5 : 2.5));
           if (!started) {
             if (loud) started = now;
             else if (now - t0 > waitMs) end(false, "no speech");      // waited for your call
@@ -317,12 +344,12 @@
 
     // answer a prompt: {choice: yes|always|no} or {option: n} or {text: your words}
     async function answer(it, how, label) {
-      ui.state("Sending", label, "sending");
+      ui.state(`Sending → ${who(it)}`, label, "sending");
       try {
         const r = await post("/api/answer", { session_id: it.session_id, ...how });
         if (!r.ok) return say(`Couldn't: ${(await r.json()).error || "it failed"}.`);
       } catch { return say("The laptop didn't answer."); }
-      return say(how.choice === "no" ? `Told ${it.project} no.` : how.choice ? "Approved." : `Told ${it.project}.`);
+      return say(how.choice === "no" ? `Told ${who(it)} no.` : how.choice ? "Approved." : `Told ${who(it)}.`);
     }
 
     // read one (or not), then wait for your call on it
@@ -330,7 +357,7 @@
       v.last = it;
       v.typed = null;                    // a press left over from the last one isn't for this one
       if (read) {
-        ui.state(it.project, it.summary, "reading");
+        ui.state(`${who(it)} says`, it.summary, "reading");
         await say(spoken(it));
         heard(it);
       }
@@ -346,16 +373,16 @@
         }).catch(() => {});
       }, 2000);
       try { await takeAnswers(); } finally { if (watch) clearInterval(watch); }
-      if (gone && v.on) { ui.state(it.project, "Answered on the laptop", "reading"); await say("Answered already."); }
+      if (gone && v.on) { ui.state(who(it), "Answered on the laptop", "reading"); await say("Answered already."); }
       return;
 
       async function takeAnswers() {
         const options = it.options || [];
         const permission = blocked && /^yes\b/i.test(options[0] || "yes");
         while (v.on) {
-          ui.state("Listening", permission ? `${it.project}: yes, no, always, or say what to do instead (tap when done)`
-                                : blocked ? `${it.project}: pick a number, or just say your answer (tap when done)`
-                                        : `Answer ${it.project}, or say skip, repeat, more, stop. Tap when done.`,
+          ui.state(`Listening → ${who(it)}`, permission ? `Yes, no, always, or say what to do instead (tap when done)`
+                                : blocked ? `Pick a number, or just say your answer (tap when done)`
+                                        : `Your reply goes to ${who(it)}. Or say skip, repeat, more, stop. Tap when done.`,
                    "listening");
           let text = "";
           if (!v.typed) {
@@ -369,10 +396,21 @@
           const c = command(text);
           if (c === "skip") return;
           if (c === "stop") { stop(true); await say("Voice off."); return; }
-          if (c === "repeat") { ui.state(it.project, it.summary, "reading"); await say(spoken(it)); continue; }
+          if (c === "repeat") { ui.state(who(it), it.summary, "reading"); await say(spoken(it)); continue; }
+          if (c === "explain") {                         // plainer, from the whole reply
+            ui.state(who(it), "Explaining", "reading");
+            let plainer = "";
+            try {
+              const r = await post("/api/explain", { id: it.id });
+              if (r.ok) plainer = (await r.json()).text || "";
+            } catch {}
+            await say(plainer || plainText(it.text).slice(0, 600) || spoken(it));
+            continue;
+          }
+          if (!blocked && thanks(text)) { heard(it); return; }   // ("ok" on a prompt is a yes)
           if (c === "more") {
             const full = plainText(it.text);
-            ui.state(it.project, "Reading the whole reply", "reading");
+            ui.state(who(it), "Reading the whole reply", "reading");
             await say(full.length > 1500 ? full.slice(0, 1500) + ". That's the first part, the rest is on the screen."
                                          : full || "There's nothing more.");
             continue;
@@ -390,13 +428,13 @@
             await answer(it, { text }, `“${text}”`);
             return;
           }
-          ui.state("Sending", `“${text}”`, "sending");
+          ui.state(`Sending → ${who(it)}`, `“${text}”`, "sending");
           let err = "";
           try {
             const r = await post("/api/send", { session_id: it.session_id, text });
             if (!r.ok) err = (await r.json()).error || "it failed";
           } catch { err = "the laptop didn't answer"; }
-          await say(err ? `Couldn't send that: ${err}.` : `Sent to ${it.project}.`);
+          await say(err ? `Couldn't send that: ${err}.` : `Sent to ${who(it)}.`);
           return;
         }
       }

@@ -320,6 +320,7 @@ def handle_hook(h: dict):
     item = {
         "id": uuid.uuid4().hex[:12], "ts": time.time(), "kind": kind,
         "project": project, "cwd": cwd, "session_id": h.get("session_id", ""),
+        "who": who_for(h.get("session_id", ""), project),
         "prompt": prompt[:2000], "summary": summary, "text": reply[-20000:], "heard": False,
         "options": options if kind == "blocked" else [],
     }
@@ -337,6 +338,29 @@ def handle_hook(h: dict):
     threading.Thread(target=tts, args=(spoken(item),), daemon=True).start()
 
 
+def add_you(session_id: str, text: str):
+    """What he said back (sent, answered, replied): kept in the feed for the thread view, as
+    kind "you", already heard. /api/feed returns these under "you", not "items", and SSE
+    sends them as type "you", so nothing that reads "items" ever reads them aloud."""
+    with lock:
+        last = next((it for it in reversed(items)
+                     if it["session_id"] == session_id and it["kind"] != "you"), {})
+        item = {"id": uuid.uuid4().hex[:12], "ts": time.time(), "kind": "you",
+                "session_id": session_id, "project": last.get("project", "agent"),
+                "who": last.get("who") or last.get("project", "agent"), "text": text[:4000], "heard": True}
+        items.append(item)
+        del items[:-KEEP]
+        save()
+    broadcast({"type": "you", "item": item})
+
+
+EXPLAIN_PROMPT = """A coding agent said this to a developer who's driving and only hears it. He \
+didn't get what it wants from him. In ONE or two short plain spoken sentences: what it did, \
+and exactly what it needs him to say or decide. No paths, no jargon. Output only that.
+
+{text}"""
+
+
 def worker():
     while True:
         h = jobs.get()
@@ -346,13 +370,34 @@ def worker():
             log.exception("hook failed")
 
 
+SESSIONS = Path.home() / ".claude" / "sessions"
+
+
+def who_for(session_id: str, project: str) -> str:
+    """Which session, said out loud: Claude Code's own name for it ("truck-assistant",
+    "ftf-91") made speakable ("truck assistant", "ftf, 91"); the project if it has none."""
+    name = ""
+    for f in SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        if d.get("sessionId") == session_id:
+            name = d.get("name") or ""
+            break
+    if not name:
+        return project
+    parts = name.split("-")
+    if len(parts) > 1 and re.fullmatch(r"[0-9a-f]{2,3}", parts[-1]):   # the -91 / -b3 tag
+        return " ".join(parts[:-1]) + ", " + parts[-1]
+    return " ".join(parts)
+
+
 def spoken(item: dict) -> str:
     s = item["summary"].strip()
     if not s.endswith((".", "?", "!")):
         s += "."
-    if item["kind"] == "blocked":
-        return f"{item['project']} {s}" if s.startswith("needs") else f"{item['project']} asks: {s}"
-    return f"{item['project']} says: {s}"
+    return f"{item.get('who') or item['project']}: {s}"   # always says who's talking
 
 
 # ---- a natural voice (Kokoro, runs here) -----------------------------------------------
@@ -641,7 +686,10 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(url.query)
         if url.path == "/api/feed":
             with lock:
-                return self.send(200, {"items": items[-100:][::-1], "settings": settings})
+                agents = [i for i in items if i["kind"] != "you"]
+                you = [i for i in items if i["kind"] == "you"]
+                return self.send(200, {"items": agents[-100:][::-1], "you": you[-100:][::-1],
+                                       "settings": settings})
         if url.path == "/api/settings":
             return self.send(200, settings)
         if url.path == "/api/next":
@@ -709,11 +757,13 @@ class Handler(BaseHTTPRequestHandler):
                     answer_prompt(it["session_id"], choice or "", text="" if choice else text)
                 except Exception as e:
                     return self.send(200, {"spoken": f"Couldn't answer {it['project']}: {e}."})
+                add_you(it["session_id"], choice or text)
                 return self.send(200, {"spoken": f"Told {it['project']} {choice or 'that'}."})
             try:
                 send_to_session(it["session_id"], text)
             except Exception as e:
                 return self.send(200, {"spoken": f"Couldn't send that to {it['project']}: {e}."})
+            add_you(it["session_id"], text)
             log.info("reply to %s: %s", it["project"], text)
             return self.send(200, {"spoken": f"Sent to {it['project']}."})
         if url.path == "/api/log":
@@ -730,6 +780,7 @@ class Handler(BaseHTTPRequestHandler):
                 log.warning("answer failed: %s", e)
                 return self.send(502, {"error": str(e)})
             log.info("answered %s: %s", b.get("session_id", "")[:8], done)
+            add_you(b.get("session_id", ""), (b.get("text") or "").strip() or b.get("choice") or done)
             return self.send(200, {"ok": True})
         if url.path == "/api/send":
             b = self.body()
@@ -744,7 +795,20 @@ class Handler(BaseHTTPRequestHandler):
                 log.warning("send failed: %s", e)
                 return self.send(502, {"error": str(e)})
             log.info("sent to %s: %s", b["session_id"][:8], text)
+            add_you(b["session_id"], text)
             return self.send(200, {"ok": True})
+        if url.path == "/api/explain":       # {id}: that item again, plainer ("what do you need?")
+            it_id = self.body().get("id", "")
+            with lock:
+                it = next((i for i in items if i["id"] == it_id), None)
+            if it is None:
+                return self.send(404, {"error": "no such item"})
+            try:
+                text = haiku(EXPLAIN_PROMPT.format(text=(it.get("text") or it.get("summary") or "")[-6000:]))
+            except Exception as e:
+                log.warning("explain failed: %s", e)
+                return self.send(502, {"error": str(e)})
+            return self.send(200, {"text": text})
         if url.path == "/api/heard":
             ids = set(self.body().get("ids") or [])
             with lock:
