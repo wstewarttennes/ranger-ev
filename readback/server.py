@@ -167,8 +167,10 @@ def plain(text: str) -> str:
 
 
 def haiku(body: str) -> str:
+    # no MCP servers, settings, hooks or tools: a bare one-shot is ~2s, the full CLI was 12-20s
     out = subprocess.run(
-        [CLAUDE, "-p", "--model", MODEL, "--no-session-persistence"],
+        [CLAUDE, "-p", "--model", MODEL, "--no-session-persistence", "--strict-mcp-config",
+         "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "", "--tools", ""],
         input=body, capture_output=True, text=True, timeout=90, cwd=DATA,
         env={**os.environ, "READBACK_SKIP": "1"},   # don't let this session feed itself
     )
@@ -576,6 +578,35 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def tts_stream(self, text: str):
+        """Relay west-4's /stream: raw 16-bit PCM, passed on as it arrives."""
+        voice = settings.get("voice") or ""
+        if not voice.startswith("cb_") or not text.strip():
+            return self.send(409, {"error": "not a streaming voice"})
+        try:
+            up = urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": text[:1000], "voice": voice[3:]}), timeout=30)
+        except Exception as e:
+            log.warning("tts stream: %s", e)
+            return self.send(503, {"error": "voice server down"})
+        with up:
+            self.send_response(200)
+            self.send_header("Content-Type", up.headers.get("Content-Type", "audio/L16;rate=24000;channels=1"))
+            self.send_header("X-Sample-Rate", up.headers.get("X-Sample-Rate", "24000"))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "X-Sample-Rate")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass                          # stopped listening: closing `up` stops west-4 too
+        self.close_connection = True
+
     def send(self, code: int, body, ctype="application/json"):
         if not isinstance(body, (bytes, str)):
             body = json.dumps(body)
@@ -620,6 +651,8 @@ class Handler(BaseHTTPRequestHandler):
             if out is None:
                 return self.send(503, {"error": "no voice"})
             return self.send(200, out[0], out[1])
+        if url.path == "/api/tts_stream":    # Chatterbox voices: audio as it's made (409 = use /api/tts)
+            return self.tts_stream(qs.get("text", [""])[0])
         if url.path == "/api/prompt":       # is that session still waiting on its prompt?
             try:
                 open_ = read_prompt(qs.get("session_id", [""])[0]) is not None

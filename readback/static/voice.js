@@ -103,7 +103,7 @@
       });
     }
 
-    // the natural voice (from the server); the browser's voice if that fails. A sentence at a
+    // The other voices (from the server); the browser's voice if that fails. A sentence at a
     // time, the next one made while this one plays, so it starts talking sooner.
     function chunks(text) {
       const parts = (text.match(/[^.!?]+(?:[.!?]+["')\]]*|$)\s*/g) || [text]).map(p => p.trim()).filter(Boolean);
@@ -117,10 +117,82 @@
     const audioFor = text => fetch(base + "/api/tts?text=" + encodeURIComponent(text))
       .then(r => r.ok ? r.blob() : Promise.reject()).then(b => URL.createObjectURL(b)).catch(() => null);
 
-    async function say(text) {
+    // Chatterbox voices stream: raw 16-bit PCM as west-4 makes it, played back to back on the
+    // shared AudioContext -- talking in ~1s, no gaps between sentences. false = not streamed
+    // (another voice, server down, iOS audio not unlocked): use the sentence-at-a-time path.
+    async function sayStream(text, run) {
+      const ac = ctx();
+      if (ac.state !== "running" || !window.ReadableStream) return false;
+      const abort = new AbortController();
+      let r;
+      try { r = await fetch(base + "/api/tts_stream?text=" + encodeURIComponent(text), { signal: abort.signal }); }
+      catch { return false; }
+      if (!r.ok || !r.body) return false;
+      const rate = +(r.headers.get("X-Sample-Rate") || ((r.headers.get("Content-Type") || "").match(/rate=(\d+)/) || [])[1] || 24000);
+      const reader = r.body.getReader(), playing = new Set();
+      const stopAll = () => { abort.abort(); playing.forEach(s => { try { s.stop(); } catch {} }); };
+      run.stopStream = stopAll;
+      let at = 0, got = 0, odd = null;
+      try {
+        while (!run.cut) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          let bytes = value;
+          if (odd) { bytes = new Uint8Array(odd.length + value.length); bytes.set(odd); bytes.set(value, odd.length); }
+          odd = bytes.length % 2 ? bytes.slice(-1) : null;
+          const n = bytes.length >> 1;
+          if (!n) continue;
+          const pcm = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+          const buf = ac.createBuffer(1, n, rate), ch = buf.getChannelData(0);
+          for (let i = 0; i < n; i++) ch[i] = pcm.getInt16(i * 2, true) / 32768;
+          const src = ac.createBufferSource();
+          src.buffer = buf;
+          src.connect(ac.destination);
+          // a small cushion at the start (and after a hiccup) so it doesn't stutter
+          if (at < ac.currentTime) at = ac.currentTime + (got ? 0.05 : 0.25);
+          src.start(at);
+          at += buf.duration;
+          got += n;
+          playing.add(src);
+          src.onended = () => playing.delete(src);
+        }
+      } catch {}                                     // aborted (cut short) or the stream dropped
+      if (run.cut) { stopAll(); return true; }
+      if (!got) return false;
+      await new Promise(res => {                     // until it's done playing (or cut short)
+        const timer = setTimeout(res, Math.max(0, at - ac.currentTime) * 1000 + 50);
+        run.stopStream = () => { stopAll(); clearTimeout(timer); res(); };
+      });
+      return true;
+    }
+
+    // One voice per page: the loop, a card's Play and the knob's SAY: lines all queue here and
+    // go one at a time, never while the mic is listening. stop() drops what's still waiting.
+    // What was said lately is kept so the same line isn't read twice (knob + feed).
+    v.chain = Promise.resolve(); v.gen = 0; v.listening = null; v.recent = [];
+    const key = text => clean(text).replace(/^[a-z0-9-]+ (says|asks) /, "");
+    function saidRecently(text) {
+      const k = key(text), now = Date.now();
+      v.recent = v.recent.filter(r => now - r.t < 180000);
+      return !!k && v.recent.some(r => r.k === k || (k.length > 30 && (r.k.includes(k) || k.includes(r.k))));
+    }
+    function say(text) {
+      const g = v.gen;
+      v.recent.push({ k: key(text), t: Date.now() });   // counts as said once it's queued
+      const p = v.chain.then(async () => {
+        while (v.listening) await v.listening;
+        if (g !== v.gen) return;
+        await sayNow(text);
+      });
+      v.chain = p.catch(() => {});
+      return v.chain;
+    }
+
+    async function sayNow(text) {
       const run = { cut: false };
       let stopPlay = () => {};
-      v.sayDone = () => { run.cut = true; stopPlay(); };     // a button press / stop cuts it short
+      v.sayDone = () => { run.cut = true; stopPlay(); if (run.stopStream) run.stopStream(); };   // a button press / stop cuts it short
+      if (await sayStream(text, run) || run.cut) { v.sayDone = null; return; }
       const parts = chunks(text);
       let next = audioFor(parts[0]);
       for (let i = 0; i < parts.length && !run.cut; i++) {
@@ -170,7 +242,16 @@
       v.stream = null;
     }
 
-    async function listen() {
+    // waitMs: how long to wait for you to start talking before giving up on this one
+    async function listen(waitMs = 20000) {
+      await v.chain;                             // nothing still talking when the mic opens
+      let done;
+      v.listening = new Promise(r => { done = r; });
+      try { return await listenNow(waitMs); }
+      finally { v.listening = null; done(); }
+    }
+
+    async function listenNow(waitMs) {
       const stream = await mic();
       const mime = MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : "audio/webm";
       const rec = new MediaRecorder(stream, { mimeType: mime }), chunks = [];
@@ -202,10 +283,10 @@
           const loud = rms > Math.max(0.01, (floor / Math.max(n, 1)) * 2.5);
           if (!started) {
             if (loud) started = now;
-            else if (now - t0 > 20000) end(false, "no speech");       // waited for your call
+            else if (now - t0 > waitMs) end(false, "no speech");      // waited for your call
           } else {
             if (loud) quietSince = 0; else if (!quietSince) quietSince = now;
-            if (quietSince && now - quietSince > 1500) end(true, "pause");
+            if (quietSince && now - quietSince > 1200) end(true, "pause");
             else if (now - started > 45000) end(true, "max length");
           }
         }, 50);
@@ -279,12 +360,12 @@
           let text = "";
           if (!v.typed) {
             await beep();
-            try { text = await listen(); }
+            try { text = await listen(blocked ? 20000 : 8000); }   // only a question waits long
             catch (e) { log("error", { message: String(e && e.message || e) }); if (v.on) await say("I couldn't hear that. " + (e.message || "")); return; }
           }
           if (v.typed) { text = v.typed; v.typed = null; }   // a button instead of your voice
           if (!v.on || gone) return;
-          if (!text) { await say("Didn't hear anything. Moving on."); return; }
+          if (!text) { if (blocked) await say("Didn't hear anything. Moving on."); return; }
           const c = command(text);
           if (c === "skip") return;
           if (c === "stop") { stop(true); await say("Voice off."); return; }
@@ -345,14 +426,15 @@
 
     function stop(release) {
       player.pause();
+      if (v.sayDone) v.sayDone();          // silence, even outside a conversation (a card's Play)
       if (release) releaseMic();
       if (v.tapped) v.tapped();
       if ("speechSynthesis" in window) speechSynthesis.cancel();
+      v.gen++;                             // drop anything still queued to be said
       if (!v.on && !v.wake) return;
       v.on = false;
       v.queue = [];
       v.typed = null;
-      if (v.sayDone) v.sayDone();
       if (v.abort) v.abort();
       if (v.waiting) v.waiting(null);
       try { v.wake?.release(); } catch {}
@@ -365,6 +447,7 @@
       get last() { return v.last; },
       spoken,
       speak: say,
+      saidRecently,
       unlock() { ctx().resume().catch(() => {}); player.src = SILENCE; player.play().catch(() => {}); },
       async start(items, opts = {}) {
         if (v.on) { items.forEach(i => this.incoming(i)); return; }
