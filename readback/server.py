@@ -80,7 +80,10 @@ The agent's reply:
 lock = threading.Lock()
 items: list[dict] = []
 MODES = ("off", "read", "talk")
-settings = {"mode": "off", "muted": [], "voice": "af_heart", "speed": 1.05}
+# others: also voice the other sessions' replies (off: only MAIN talks, the rest report to it)
+settings = {"mode": "off", "muted": [], "voice": "af_heart", "speed": 1.05, "others": False}
+MAIN = os.environ.get("READBACK_MAIN", "truck-assistant")   # the session voice talks with
+TRACKER = DATA / "tracker.md"     # MAIN's running "now working on" list, shown on the Voice tab
 last_read: dict | None = None   # the newest item /api/next handed out: what /api/reply answers
 listeners: list[queue.Queue] = []
 jobs: queue.Queue = queue.Queue()
@@ -98,7 +101,7 @@ def load():
         saved = json.loads((DATA / "settings.json").read_text())
         if "auto_read" in saved and "mode" not in saved:      # the first version's on/off switch
             saved["mode"] = "read" if saved["auto_read"] else "off"
-        settings.update({k: saved[k] for k in ("mode", "muted", "voice", "speed") if k in saved})
+        settings.update({k: saved[k] for k in ("mode", "muted", "voice", "speed", "others") if k in saved})
     except Exception:
         pass
 
@@ -317,11 +320,14 @@ def handle_hook(h: dict):
         summary = summarize(prompt, reply)
     else:
         return
+    name = session_name(h.get("session_id", ""))
+    # not the main session (and others are off): on the feed, already heard, never voiced
+    quiet = not settings.get("others") and name != MAIN
     item = {
-        "id": uuid.uuid4().hex[:12], "ts": time.time(), "kind": kind,
+        "id": uuid.uuid4().hex[:12], "ts": time.time(), "kind": kind, "quiet": quiet,
         "project": project, "cwd": cwd, "session_id": h.get("session_id", ""),
-        "who": who_for(h.get("session_id", ""), project),
-        "prompt": prompt[:2000], "summary": summary, "text": reply[-20000:], "heard": False,
+        "who": who_for(h.get("session_id", ""), project, name),
+        "prompt": prompt[:2000], "summary": summary, "text": reply[-20000:], "heard": quiet,
         "options": options if kind == "blocked" else [],
     }
     with lock:
@@ -373,18 +379,22 @@ def worker():
 SESSIONS = Path.home() / ".claude" / "sessions"
 
 
-def who_for(session_id: str, project: str) -> str:
-    """Which session, said out loud: Claude Code's own name for it ("truck-assistant",
-    "ftf-91") made speakable ("truck assistant", "ftf, 91"); the project if it has none."""
-    name = ""
+def session_name(session_id: str) -> str:
+    """Claude Code's own name for the session ("truck-assistant", "ftf-91"), "" if unknown."""
     for f in SESSIONS.glob("*.json"):
         try:
             d = json.loads(f.read_text())
         except Exception:
             continue
         if d.get("sessionId") == session_id:
-            name = d.get("name") or ""
-            break
+            return d.get("name") or ""
+    return ""
+
+
+def who_for(session_id: str, project: str, name: str | None = None) -> str:
+    """Which session, said out loud: its name made speakable ("truck assistant", "ftf, 91");
+    the project if it has none."""
+    name = session_name(session_id) if name is None else name
     if not name:
         return project
     parts = name.split("-")
@@ -692,6 +702,11 @@ class Handler(BaseHTTPRequestHandler):
                                        "settings": settings})
         if url.path == "/api/settings":
             return self.send(200, settings)
+        if url.path == "/api/tracker":       # MAIN's "now working on" list (markdown)
+            try:
+                return self.send(200, {"text": TRACKER.read_text()[:20000], "ts": TRACKER.stat().st_mtime})
+            except FileNotFoundError:
+                return self.send(200, {"text": "", "ts": 0})
         if url.path == "/api/next":
             return self.next_unheard(qs)
         if url.path == "/api/tts":
@@ -827,6 +842,8 @@ class Handler(BaseHTTPRequestHandler):
                     settings["muted"] = [str(m) for m in b["muted"]]
                 if isinstance(b.get("voice"), str) and re.fullmatch(r"[A-Za-z0-9_]{2,40}", b["voice"]):
                     settings["voice"] = b["voice"]     # a local voice or an ElevenLabs voice id
+                if isinstance(b.get("others"), bool):
+                    settings["others"] = b["others"]
                 if isinstance(b.get("speed"), (int, float)) and 0.7 <= b["speed"] <= 1.5:
                     settings["speed"] = float(b["speed"])
                 save()
@@ -875,10 +892,29 @@ class Handler(BaseHTTPRequestHandler):
             listeners.remove(q)
 
 
+def watch_tracker():
+    """Tell the clients when the tracker file changes (it's rewritten after every change)."""
+    seen = None
+    while True:
+        try:
+            ts = TRACKER.stat().st_mtime
+        except FileNotFoundError:
+            ts = 0
+        if seen is not None and ts != seen:
+            try:
+                text = TRACKER.read_text()[:20000]
+            except FileNotFoundError:
+                text = ""
+            broadcast({"type": "tracker", "text": text, "ts": ts})
+        seen = ts
+        time.sleep(2)
+
+
 def main():
     load()
     prune_tts()
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=watch_tracker, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     log.info("readback on http://%s:%d (data %s)", HOST, PORT, DATA)

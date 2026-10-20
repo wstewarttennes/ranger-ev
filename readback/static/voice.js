@@ -487,8 +487,12 @@
       speak: say,
       saidRecently,
       unlock() { ctx().resume().catch(() => {}); player.src = SILENCE; player.play().catch(() => {}); },
+      // quiet items (other sessions, while voice is only for the main one) aren't voiced on
+      // their own -- only when asked for (a card's press: once)
       async start(items, opts = {}) {
+        if (!opts.once) items = items.filter(i => !i.quiet);
         if (v.on) { items.forEach(i => this.incoming(i)); return; }
+        if (!items.length && !opts.greet) return;
         await begin(!!opts.once);
         v.queue = [...items];
         if (opts.greet) await say(items.length ? `${items.length} new.` : "Nothing new yet.");
@@ -502,7 +506,7 @@
         stop();
       },
       incoming(item) {
-        if (!v.on) return;
+        if (!v.on || item.quiet) return;
         if (v.waiting) v.waiting(item); else v.queue.push(item);
       },
       press(words) {
