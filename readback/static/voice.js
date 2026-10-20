@@ -39,7 +39,7 @@
   const thanks = text => {
     const t = clean(text);
     return t.split(" ").length <= 3 &&
-      /^(thanks|thank you|thank u|thx|ty|cool|ok|okay|k|got it|sounds good|nice|great|perfect|awesome|sweet|word|bet|alright|all right)( .*)?$/.test(t);
+      /^(thanks|thank you|thank u|thx|ty|cool|ok|okay|k|got it|sounds good|sounds great|sounds perfect|love it|nice|great|perfect|awesome|sweet|word|bet|alright|all right|all good|good)( .*)?$/.test(t);
   };
 
   // a spoken answer to a permission prompt (server.py yes_no has the same lists)
@@ -429,12 +429,13 @@
             return;
           }
           ui.state(`Sending → ${who(it)}`, `“${text}”`, "sending");
-          let err = "";
+          let err = "", to = who(it);
           try {
             const r = await post("/api/send", { session_id: it.session_id, text });
-            if (!r.ok) err = (await r.json()).error || "it failed";
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok) err = d.error || "it failed"; else to = d.to || to;   // voice may route it to the main session
           } catch { err = "the laptop didn't answer"; }
-          await say(err ? `Couldn't send that: ${err}.` : `Sent to ${who(it)}.`);
+          await say(err ? `Couldn't send that: ${err}.` : `Sent to ${to}.`);
           return;
         }
       }

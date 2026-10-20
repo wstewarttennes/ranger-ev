@@ -391,6 +391,30 @@ def session_name(session_id: str) -> str:
     return ""
 
 
+def main_session() -> str:
+    """Session id of MAIN (the newest one by that name), "" if it isn't running."""
+    best, at = "", -1
+    for f in SESSIONS.glob("*.json"):
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        if d.get("name") == MAIN and d.get("updatedAt", 0) > at:
+            best, at = d.get("sessionId", ""), d.get("updatedAt", 0)
+    return best
+
+
+def voice_target(session_id: str, who: str, text: str) -> tuple[str, str]:
+    """Where a spoken reply goes. Voice talks only with MAIN (unless "others" is on): a
+    reply aimed at another session goes to MAIN instead, saying which one it was about."""
+    if settings.get("others") or session_name(session_id) == MAIN:
+        return session_id, text
+    main = main_session()
+    if not main:
+        return session_id, text
+    return main, f"(re {who}) {text}"
+
+
 def who_for(session_id: str, project: str, name: str | None = None) -> str:
     """Which session, said out loud: its name made speakable ("truck assistant", "ftf, 91");
     the project if it has none."""
@@ -774,11 +798,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, {"spoken": f"Couldn't answer {it['project']}: {e}."})
                 add_you(it["session_id"], choice or text)
                 return self.send(200, {"spoken": f"Told {it['project']} {choice or 'that'}."})
+            target, text = voice_target(it["session_id"], it.get("who") or it["project"], text)
             try:
-                send_to_session(it["session_id"], text)
+                send_to_session(target, text)
             except Exception as e:
                 return self.send(200, {"spoken": f"Couldn't send that to {it['project']}: {e}."})
-            add_you(it["session_id"], text)
+            add_you(target, text)
             log.info("reply to %s: %s", it["project"], text)
             return self.send(200, {"spoken": f"Sent to {it['project']}."})
         if url.path == "/api/log":
@@ -802,8 +827,13 @@ class Handler(BaseHTTPRequestHandler):
             text = (b.get("text") or "").strip()
             if not text or not b.get("session_id"):
                 return self.send(400, {"error": "session_id and text needed"})
+            with lock:
+                who = next((i.get("who") or i["project"] for i in reversed(items)
+                            if i["session_id"] == b["session_id"] and i["kind"] != "you"), "agent")
+            target, text = voice_target(b["session_id"], who, text)
+            b["session_id"] = target
             try:
-                send_to_session(b["session_id"], text)
+                send_to_session(target, text)
             except LookupError as e:
                 return self.send(404, {"error": str(e)})
             except Exception as e:
@@ -811,7 +841,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(502, {"error": str(e)})
             log.info("sent to %s: %s", b["session_id"][:8], text)
             add_you(b["session_id"], text)
-            return self.send(200, {"ok": True})
+            return self.send(200, {"ok": True, "to": who_for(target, "agent")})
         if url.path == "/api/explain":       # {id}: that item again, plainer ("what do you need?")
             it_id = self.body().get("id", "")
             with lock:
@@ -910,8 +940,26 @@ def watch_tracker():
         time.sleep(2)
 
 
+def quiet_old_items():
+    """Items from before voice went main-only have no "quiet": settle them now, or a
+    reload reads the old backlog of every session (and he answers the wrong one)."""
+    names: dict[str, str] = {}
+    with lock:
+        for it in items:
+            if it["kind"] == "you" or "quiet" in it:
+                continue
+            sid = it["session_id"]
+            if sid not in names:
+                names[sid] = session_name(sid)
+            it["quiet"] = names[sid] != MAIN
+            if it["quiet"]:
+                it["heard"] = True
+        save()
+
+
 def main():
     load()
+    quiet_old_items()
     prune_tts()
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=watch_tracker, daemon=True).start()
