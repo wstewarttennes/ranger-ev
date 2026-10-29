@@ -558,7 +558,25 @@ def transcribe(audio: bytes, ctype: str) -> str:
         raise RuntimeError("no speech-to-text server (READBACK_STT)")
     req = Request(STT, data=audio, headers={"Content-Type": ctype}, method="POST")
     with urlopen(req, timeout=30) as r:
-        return json.loads(r.read()).get("text", "").strip()
+        text = json.loads(r.read()).get("text", "").strip()
+    return "" if is_hallucination(text) else text
+
+
+# whisper invents these from near-silence (worse on a Bluetooth headset's call profile)
+HALLUCINATIONS = (
+    "thank you", "thanks for watching", "thank you for watching", "co-chair", "you",
+    "the end of the day is a very good thing", "bye", "subtitles by", "please subscribe",
+)
+
+
+def is_hallucination(text: str) -> bool:
+    t = re.sub(r"[^a-z' -]", "", text.lower()).strip()
+    while t:                                    # peel off phrases; all fake = nothing said
+        h = next((h for h in sorted(HALLUCINATIONS, key=len, reverse=True) if t.startswith(h)), None)
+        if not h:
+            return False
+        t = t[len(h):].strip(" -")
+    return True
 
 
 def herdr(*args: str) -> str:
