@@ -43,6 +43,7 @@ Not truck-facing but also laptop-only:
 7. OK to log the same Claude account into west-4 + update it? (yes/no)
 
 Answers:
+- Q-tui (2026-10-30): (a) keep herdr for daily work; switch to goblin TUI only once GOB-193 is fully built and proven. Run west-4 latency tests with herdr + mosh now.
 - Q3 (2026-10-30): slow = (a) typing into sessions from the laptop, a bit hard to use -- he thinks herdr itself. Wants to switch herdr -> goblin TUI; check if west-4 sessions through it beat herdr-over-ssh. Ticket: GOB-193 (herdr gap), related GOB-159 (interleaving). Don't file new.
 - Q2 (2026-10-30): west-4 is at his house, plugged in, on tailscale. Laptop was in the truck on LTE during the baseline.
 - Q7 (2026-10-30): ok to update + log in without his hands; browser login would be queued for a desk -- not needed, already logged in.
@@ -78,5 +79,22 @@ Typing path -- why it would be SLOWER than herdr-over-ssh as built:
 
 To beat herdr it'd need: a direct path (TUI -> worker on the tailnet, backend only for state), a persistent PTY attach instead of send-keys-per-key, push-on-output instead of 0.5s poll (or capture-pane snapshots per GOB-159), and "any session" not just pipeline agents. Doable, but it's a real project -- not a config switch.
 
-Draft comment for GOB-193 (for Weston to post, not posted):
-> Some notes from checking this 2026-10-30 (my Claude dug into it): the TUI is on main now and has scrollback (pyte HistoryScreen), so item 2 is mostly there. Two things I think are missing from the list -- it only sees goblin pipeline agents, not normal claude sessions, and typing goes TUI -> backend -> worker -> `tmux send-keys` per key with output polled every 0.5s, so it'd feel slower than herdr over ssh. Probably needs a direct worker connection + persistent PTY before it can replace herdr for me?? Related: GOB-159.
+(Draft GOB-193 comment dropped -- Weston already posted his own.)
+
+## Latency results, round 1 (2026-10-30, laptop + Pi in the truck on LTE)
+
+| test | result |
+|---|---|
+| tailscale ping laptop -> west-4 | 36-49ms |
+| raw `ssh -tt west-4 cat`, keystroke echo | p50 83ms (one run 139ms), max 286ms -- LTE jitter |
+| herdr itself on west-4 (send-text -> on screen, no network) | p50 10ms incl. CLI spawn (CLI call alone ~5ms) |
+| Pi -> laptop, one ssh + `herdr workspace list` | ~420-470ms (mostly ssh connect; the dashboard keeps its connection open so it doesn't pay this per call) |
+| Pi -> west-4 ssh | **fails, rc 255** -- Pi's key not authorized on west-4 (needs Weston's ok) |
+| claude haiku turn, laptop | 6.4-9.6s (LTE) |
+| claude turn, west-4 | **can't run -- OAuth session expired**. `claude auth status` says logged in, the real call fails. Needs a browser login at a desk. |
+
+Read: herdr is NOT the slow part (10ms). Over ssh, every keystroke waits a full round trip (80-140ms on LTE, few ms expected at home) -- that's "typing feels laggy". mosh fixes exactly this with local echo. Also suspect for 9/23: herdr's one-global-size means the laptop + truck clients attached to west-4 herdr at the same time fought over size -> full redraws on every switch (fixed later for the truck with the never-resize input client).
+
+Scripted herdr-over-ssh attach couldn't be measured -- the client never echoed in a fake pty (likely waits on terminal capability replies). The typing-feel test needs Weston at a real terminal: `mosh westonstewart-tennes@west-4 -- ~/.local/bin/herdr` vs `ssh -t ...` vs `herdr --remote westonstewart-tennes@west-4`, workspace `latency-test`.
+
+Still to do: re-run at home wifi; readback-on-west-4 (blocked on claude login); Pi -> west-4 (blocked on key).
