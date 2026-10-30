@@ -43,6 +43,9 @@ Not truck-facing but also laptop-only:
 7. OK to log the same Claude account into west-4 + update it? (yes/no)
 
 Answers:
+- Q5 (2026-10-30): docker stacks -- ideally everything runs in goblin (pipelines/previews); any local stacks still needed go to west-4, not the laptop.
+- Pi key on west-4: yes. Turns out it's ALREADY authorized (authorized_keys line 3, the same `ranger-pi->mac` key). So the rc=255 from the Pi is something else -- best guess host key verification (Pi's known_hosts may only know `west-4` by name, not 100.108.41.10). Can't check: Pi offline since ~2h (truck off). Check next time it's on, don't loop.
+- west-4 browser login: queued for Sunday (2026-11-01), Weston back at a desk.
 - Q4 (2026-10-30): ideally ALL sessions off the laptop (laptop just attaches) -- but decide with the speed-test numbers.
 - Q-tui (2026-10-30): (a) keep herdr for daily work; switch to goblin TUI only once GOB-193 is fully built and proven. Run west-4 latency tests with herdr + mosh now.
 - Q3 (2026-10-30): slow = (a) typing into sessions from the laptop, a bit hard to use -- he thinks herdr itself. Wants to switch herdr -> goblin TUI; check if west-4 sessions through it beat herdr-over-ssh. Ticket: GOB-193 (herdr gap), related GOB-159 (interleaving). Don't file new.
