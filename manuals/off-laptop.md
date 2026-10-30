@@ -43,6 +43,7 @@ Not truck-facing but also laptop-only:
 7. OK to log the same Claude account into west-4 + update it? (yes/no)
 
 Answers:
+- Q3 (2026-10-30): slow = (a) typing into sessions from the laptop, a bit hard to use -- he thinks herdr itself. Wants to switch herdr -> goblin TUI; check if west-4 sessions through it beat herdr-over-ssh. Ticket: GOB-193 (herdr gap), related GOB-159 (interleaving). Don't file new.
 - Q2 (2026-10-30): west-4 is at his house, plugged in, on tailscale. Laptop was in the truck on LTE during the baseline.
 - Q7 (2026-10-30): ok to update + log in without his hands; browser login would be queued for a desk -- not needed, already logged in.
 - Q1 (2026-10-30): ideally (b) everything on an always-on box, BUT worried it won't feel fast from the laptop -> test latency on west-4 first, before committing.
@@ -63,3 +64,19 @@ Answers:
 
 Setup done 2026-10-30: claude on west-4 updated 2.1.281 -> 2.1.314. Over plain ssh it reports logged out (login keychain is locked in ssh sessions), but inside west-4's herdr it's logged in (weston@cityflavor.com, max) -- so sessions must start inside herdr, not from a bare ssh shell. Scratch workspace `latency-test` (w2, ~/dev/latency-test) created on west-4, not focused, nothing running in it yet.
 Run each experiment twice: truck LTE and home wifi.
+
+## goblin TUI vs herdr (checked 2026-10-30, goblin main @ 3879313b)
+
+What it is today: `goblin tui` (goblin/tui/, merged to main in 8a19021a -- GOB-193 still says "unmerged branch", that's stale). Textual app: businesses -> pipelines -> stage tabs, blocked-first sidebar, attach (enter) / detach (ctrl+o), answer an agent's question without attaching (`a`). Scrollback now exists (pyte HistoryScreen + scroll_up/down) -- GOB-193 item 2 is partly done. Still missing: splits, starting a session (GOB-193 items 1+3).
+
+Bigger gap than GOB-193 says: it only knows **goblin pipeline agents** (tmux `goblin-{agent_id}` on a worker). Weston's 52 herdr workspaces are ad-hoc interactive claude sessions -- the TUI can't see or start those. readback + the truck also talk to herdr's CLI (pane list / read / send-text / agent_status) -- they'd need a goblin equivalent.
+
+Typing path -- why it would be SLOWER than herdr-over-ssh as built:
+- keystroke: laptop TUI -> backend websocket (hellogobl.in or localhost) -> worker daemon -> spawns `tmux send-keys -H` per message (worker_daemon.py:188)
+- echo back: daemon tails the pipe-pane log, polls every 0.5s (worker_daemon.py:435) -> backend -> TUI. That's up to 500ms before you see your own typing, plus 2 extra hops. herdr/mosh is laptop -> west-4 direct, mosh echoes locally.
+- GOB-159 (two writers spliced into one stream) is the same stream.
+
+To beat herdr it'd need: a direct path (TUI -> worker on the tailnet, backend only for state), a persistent PTY attach instead of send-keys-per-key, push-on-output instead of 0.5s poll (or capture-pane snapshots per GOB-159), and "any session" not just pipeline agents. Doable, but it's a real project -- not a config switch.
+
+Draft comment for GOB-193 (for Weston to post, not posted):
+> Some notes from checking this 2026-10-30 (my Claude dug into it): the TUI is on main now and has scrollback (pyte HistoryScreen), so item 2 is mostly there. Two things I think are missing from the list -- it only sees goblin pipeline agents, not normal claude sessions, and typing goes TUI -> backend -> worker -> `tmux send-keys` per key with output polled every 0.5s, so it'd feel slower than herdr over ssh. Probably needs a direct worker connection + persistent PTY before it can replace herdr for me?? Related: GOB-159.
