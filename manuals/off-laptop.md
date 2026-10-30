@@ -34,7 +34,8 @@ Not truck-facing but also laptop-only:
 ## Grill (one question at a time — he's driving; truck-assistant relays)
 
 1. Scope — pick one: (a) just the truck stuff keeps working with the laptop closed (voice, assistant, agents menu), or (b) everything — all sessions, docker, MCP live on an always-on box and the laptop becomes a screen?
-2. Box — west-4 ok? (yes/no; it's up and already has voice + whisper)
+2. (moved up) Where is west-4 physically -- not on your home wifi (49ms away)? and was it the same place on 9/23?
+2b. Box — west-4 ok? (yes/no; it's up and already has voice + whisper)
 3. Last time was too slow — slow where: (a) typing into sessions from the laptop, (b) the truck, (c) both?
 4. Laptop open — sessions run (a) only on the server, laptop just attaches, or (b) laptop keeps its own and the server has the truck/always-on ones?
 5. Docker dev stacks (ftf, goblin local, dijondreams) — (a) stay on laptop, (b) move?
@@ -42,3 +43,19 @@ Not truck-facing but also laptop-only:
 7. OK to log the same Claude account into west-4 + update it? (yes/no)
 
 Answers:
+- Q1 (2026-10-30): ideally (b) everything on an always-on box, BUT worried it won't feel fast from the laptop -> test latency on west-4 first, before committing.
+
+## Latency baseline (measured 2026-10-30, laptop -> west-4)
+
+- tailscale ping 49ms, direct but via public IP 71.117.160.201 -- west-4 is NOT on the laptop's LAN (the Pi is, 192.168.1.196). Every ssh keystroke round-trips ~50ms+.
+- fresh ssh connect ~0.85s. herdr CLI on west-4 itself ~28ms.
+
+## Proposed experiments (nothing touches the real laptop setup or the truck config)
+
+1. Typing feel -- scratch herdr workspace `latency-test` on west-4 running claude. Weston attaches from the laptop 3 ways: plain ssh, mosh (local echo prediction), and `herdr --remote`. Same short task in each, he rates it. Also scripted: send-text -> time until it shows in `pane read` (server side) vs on the laptop.
+2. Agent turn speed -- same prompt, same model, laptop vs west-4, time to first token + full turn. Separates "network feels slow" from "box is slow" (west-4 is 10 cores/32GB vs laptop 18/48).
+3. Readback from west-4 -- 2nd readback instance on west-4 (other port, own `tailscale serve` path), hooks only in the scratch session. Time Stop hook -> summary -> feed. Truck stays pointed at the laptop.
+4. Truck path -- from the Pi, time `herdr pane read` over ssh to west-4 vs to the laptop (the Agents view polls every 50ms).
+5. If 1 feels bad: try the laptop on the same network as west-4 (if possible) to see if it's distance or tooling.
+
+Needs: claude updated + logged in on west-4 (Q7), ok to create the scratch workspace.
