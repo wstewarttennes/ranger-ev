@@ -43,11 +43,14 @@ Not truck-facing but also laptop-only:
 7. OK to log the same Claude account into west-4 + update it? (yes/no)
 
 Answers:
+- Q2 (2026-10-30): west-4 is at his house, plugged in, on tailscale. Laptop was in the truck on LTE during the baseline.
+- Q7 (2026-10-30): ok to update + log in without his hands; browser login would be queued for a desk -- not needed, already logged in.
 - Q1 (2026-10-30): ideally (b) everything on an always-on box, BUT worried it won't feel fast from the laptop -> test latency on west-4 first, before committing.
 
 ## Latency baseline (measured 2026-10-30, laptop -> west-4)
 
 - tailscale ping 49ms, direct but via public IP 71.117.160.201 -- west-4 is NOT on the laptop's LAN (the Pi is, 192.168.1.196). Every ssh keystroke round-trips ~50ms+.
+- ⚠️ the laptop was in the truck on the LTE hotspot during this (Weston) -- so the 49ms is mostly LTE, not west-4. Re-measure from home wifi; the real home->west-4 number is probably a few ms.
 - fresh ssh connect ~0.85s. herdr CLI on west-4 itself ~28ms.
 
 ## Proposed experiments (nothing touches the real laptop setup or the truck config)
@@ -58,4 +61,5 @@ Answers:
 4. Truck path -- from the Pi, time `herdr pane read` over ssh to west-4 vs to the laptop (the Agents view polls every 50ms).
 5. If 1 feels bad: try the laptop on the same network as west-4 (if possible) to see if it's distance or tooling.
 
-Needs: claude updated + logged in on west-4 (Q7), ok to create the scratch workspace.
+Setup done 2026-10-30: claude on west-4 updated 2.1.281 -> 2.1.314. Over plain ssh it reports logged out (login keychain is locked in ssh sessions), but inside west-4's herdr it's logged in (weston@cityflavor.com, max) -- so sessions must start inside herdr, not from a bare ssh shell. Scratch workspace `latency-test` (w2, ~/dev/latency-test) created on west-4, not focused, nothing running in it yet.
+Run each experiment twice: truck LTE and home wifi.
