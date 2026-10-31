@@ -101,4 +101,6 @@ Read: herdr is NOT the slow part (10ms). Over ssh, every keystroke waits a full 
 
 Scripted herdr-over-ssh attach couldn't be measured -- the client never echoed in a fake pty (likely waits on terminal capability replies). The typing-feel test needs Weston at a real terminal: `mosh westonstewart-tennes@west-4 -- ~/.local/bin/herdr` vs `ssh -t ...` vs `herdr --remote westonstewart-tennes@west-4`, workspace `latency-test`.
 
+Pi -> west-4 FIXED 2026-10-31: rc=255 was "Host key verification failed" -- Pi's known_hosts had west-4 by name only. Added the ED25519 key under 100.108.41.10 (fingerprint fSGQGM7... matched the existing west-4 entry + the laptop's scan; backup ~/.ssh/known_hosts.bak-20261031). Works from the Pi and inside the dashboard container. Timing on truck LTE: Pi->west-4 ssh+herdr ~2.2s (tailscale ping 474ms, direct -- LTE was bad) vs Pi->laptop ~0.2s (same hotspot). Re-time at home.
+
 Still to do: re-run at home wifi; readback-on-west-4 (blocked on claude login); Pi -> west-4 (blocked on key).
