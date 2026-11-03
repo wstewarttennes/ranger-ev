@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 import hashlib
+import importlib.util
 import io
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,6 +54,7 @@ KEEP = 300                 # feed items kept on disk
 SHORT = 220                # replies this short are read as-is, no summarizing
 MAX_INPUT = 8000           # chars of the reply sent to the summarizer (the end is what matters)
 STT = os.environ.get("READBACK_STT", "")                     # whisper server's /transcribe URL
+FILTER = Path(__file__).resolve().parents[1] / "ranger-dashboard/src/agents/dictation_filter.py"
 HERDR = os.environ.get("READBACK_HERDR", str(Path.home() / ".local/bin/herdr"))
 KOKORO = Path(os.environ.get("READBACK_KOKORO", DATA / "kokoro"))   # kokoro-v1.0.onnx + voices-v1.0.bin
 ELEVEN_MODEL = os.environ.get("READBACK_ELEVEN_MODEL", "eleven_flash_v2_5")   # fast + cheap
@@ -553,12 +555,27 @@ def prune_tts():
 
 
 # ---- talking back (voice mode) --------------------------------------------------------
+_filter = None
+
+
+def clean(text: str) -> str:
+    """The dictation filter is shared with the truck's dashboard: one copy, in its checkout next
+    door. Loaded on first use, so if it's ever missing only voice fails, not the whole feed."""
+    global _filter
+    if _filter is None:
+        spec = importlib.util.spec_from_file_location("dictation_filter", FILTER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _filter = module
+    return _filter.clean(text)
+
+
 def transcribe(audio: bytes, ctype: str) -> str:
     if not STT:
         raise RuntimeError("no speech-to-text server (READBACK_STT)")
     req = Request(STT, data=audio, headers={"Content-Type": ctype}, method="POST")
     with urlopen(req, timeout=30) as r:
-        text = json.loads(r.read()).get("text", "").strip()
+        text = clean(json.loads(r.read()).get("text", ""))
     return "" if is_hallucination(text) else text
 
 
