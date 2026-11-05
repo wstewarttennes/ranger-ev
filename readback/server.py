@@ -341,9 +341,16 @@ def handle_hook(h: dict):
         del items[:-KEEP]
         save()
     log.info("%s %s: %s", kind, project, summary)
+    # the audio, started before the clients hear about it: a Chatterbox voice starts its stream
+    # (they join it with a head start) -- only if it'll be read on its own, since west-4 is one
+    # at a time; the others make the file (local, cheap: a card's Play is instant later)
+    if not quiet and project not in settings["muted"]:
+        if not (settings.get("voice") or "").startswith("cb_"):
+            threading.Thread(target=tts, args=(spoken(item),), daemon=True).start()
+        elif settings.get("mode") != "off":
+            Speech.release_held()               # an older reply nobody joined: this one now
+            Speech.get(spoken(item), settings["voice"])
     broadcast({"type": "item", "item": item})
-    # the audio, ready by the time a phone asks for it (it waits on the same lock if not)
-    threading.Thread(target=tts, args=(spoken(item),), daemon=True).start()
 
 
 def add_you(session_id: str, text: str):
@@ -493,8 +500,106 @@ def _kokoro_wav(text: str, voice: str, speed: float) -> bytes:
 
 
 def _chatterbox(text: str, voice: str) -> bytes:
-    with urlopen(f"{CHATTERBOX}/tts?" + urlencode({"text": text, "voice": voice[3:]}), timeout=60) as r:
+    with _west4, urlopen(f"{CHATTERBOX}/tts?" + urlencode({"text": text, "voice": voice[3:]}), timeout=60) as r:
         return r.read()
+
+
+# west-4 makes speech at about real time when it's making one thing, half that when it's
+# making two -- and then every stream runs dry and the voice stutters. So: one at a time.
+_west4 = threading.Semaphore(1)
+
+
+class Speech:
+    """One Chatterbox stream of one text, shared: whoever asks for that text (the hook that
+    starts it the moment a reply lands, the kiosk, the phone, a "repeat") gets what's been
+    made so far at once, then the rest as west-4 makes it. Kept for a while after, so a
+    repeat is instant. Everyone left before it finished (skipped), or nobody came for it
+    within HOLD seconds: it stops, freeing west-4."""
+    KEEP = 12
+    HOLD = 10
+    live: dict[str, "Speech"] = {}
+    lock = threading.Lock()
+
+    def __init__(self, text: str, voice: str):
+        self.text, self.voice = text, voice
+        self.chunks: list[bytes] = []
+        self.done, self.failed = False, ""
+        self.ctype, self.rate = "audio/L16;rate=24000;channels=1", "24000"
+        self.readers, self.held = 0, True    # held: nobody's joined yet (the hook's head start), keep going
+        self.cv = threading.Condition()
+        self.made = time.time()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @staticmethod
+    def key(text: str, voice: str) -> str:
+        return voice + "|" + re.sub(r"\s+", "", text)    # (spacing differs between callers)
+
+    @classmethod
+    def get(cls, text: str, voice: str) -> "Speech":
+        text = text[:1000]
+        k = cls.key(text, voice)
+        with cls.lock:
+            s = cls.live.get(k)
+            if s is None or s.failed or (s.done and not s.chunks):
+                s = cls.live[k] = Speech(text, voice)
+                done = sorted((k for k in cls.live if cls.live[k].done), key=lambda k: cls.live[k].made)
+                for old in done[:max(0, len(cls.live) - cls.KEEP)]:   # never one still being made
+                    cls.live.pop(old)
+            return s
+
+    @classmethod
+    def release_held(cls):
+        with cls.lock:
+            for s in cls.live.values():
+                with s.cv:
+                    s.held = False
+
+    def _stopped(self) -> bool:
+        with self.cv:
+            if self.held and time.time() - self.made > self.HOLD:
+                self.held = False                # the head start nobody came for
+            return not self.held and self.readers == 0
+
+    def _run(self):
+        try:
+            with _west4:
+                if self._stopped():               # skipped while it waited its turn
+                    raise RuntimeError("nobody listening")
+                with urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": self.text, "voice": self.voice[3:]}),
+                             timeout=30) as up:
+                    self.ctype = up.headers.get("Content-Type", self.ctype)
+                    self.rate = up.headers.get("X-Sample-Rate", self.rate)
+                    while not self._stopped():
+                        chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
+                        if not chunk:
+                            break
+                        with self.cv:
+                            self.chunks.append(chunk)
+                            self.cv.notify_all()
+                    else:
+                        raise RuntimeError("nobody listening")
+        except Exception as e:
+            self.failed = str(e) or type(e).__name__
+            if self.failed != "nobody listening":
+                log.warning("tts stream: %s", self.failed)
+        with self.cv:
+            self.done = True
+            self.cv.notify_all()
+
+    def join(self):
+        with self.cv:
+            self.readers += 1
+            self.held = False
+
+    def leave(self):
+        with self.cv:
+            self.readers -= 1
+
+    def read(self, i: int, wait: float = 30) -> bytes | None:
+        """Chunk i, waiting for it to be made. None = no more (done, failed, or stuck)."""
+        with self.cv:
+            self.cv.wait_for(lambda: i < len(self.chunks) or self.done, timeout=wait)
+            return self.chunks[i] if i < len(self.chunks) else None
 
 
 def chatterbox_voices() -> list[dict]:
@@ -519,6 +624,8 @@ def tts(text: str) -> tuple[bytes, str] | None:
     key = hashlib.sha1(f"{voice}|{speed}|{ELEVEN_MODEL if engine == 'eleven' else ''}|{text}".encode()).hexdigest()
     ext, ctype = ("mp3", "audio/mpeg") if engine == "eleven" else ("wav", "audio/wav")
     path = DATA / "tts" / f"{key}.{ext}"
+    if path.exists():
+        return path.read_bytes(), ctype
     with _tts_lock:                 # one at a time: the second asker gets the first one's file
         if path.exists():
             return path.read_bytes(), ctype
@@ -693,32 +800,35 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def tts_stream(self, text: str):
-        """Relay west-4's /stream: raw 16-bit PCM, passed on as it arrives."""
+        """West-4's speech as it's made: raw 16-bit PCM (see Speech). What's already made
+        (the hook started it when the reply landed) comes at once, the rest as it arrives."""
         voice = settings.get("voice") or ""
         if not voice.startswith("cb_") or not text.strip():
             return self.send(409, {"error": "not a streaming voice"})
+        s = Speech.get(text, voice)
+        s.join()
         try:
-            up = urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": text[:1000], "voice": voice[3:]}), timeout=30)
-        except Exception as e:
-            log.warning("tts stream: %s", e)
-            return self.send(503, {"error": "voice server down"})
-        with up:
+            first = s.read(0, wait=60)                 # waits its turn on west-4, then ~1s
+            if first is None:
+                return self.send(503, {"error": "voice server down"})
             self.send_response(200)
-            self.send_header("Content-Type", up.headers.get("Content-Type", "audio/L16;rate=24000;channels=1"))
-            self.send_header("X-Sample-Rate", up.headers.get("X-Sample-Rate", "24000"))
+            self.send_header("Content-Type", s.ctype)
+            self.send_header("X-Sample-Rate", s.rate)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Expose-Headers", "X-Sample-Rate")
             self.end_headers()
+            i, chunk = 0, first
             try:
-                while True:
-                    chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
-                    if not chunk:
-                        break
+                while chunk is not None:
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                    i += 1
+                    chunk = s.read(i)
             except (BrokenPipeError, ConnectionResetError):
-                pass                          # stopped listening: closing `up` stops west-4 too
+                pass                          # stopped listening (skipped): Speech stops if nobody's left
+        finally:
+            s.leave()
         self.close_connection = True
 
     def send(self, code: int, body, ctype="application/json"):

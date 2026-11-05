@@ -85,6 +85,21 @@
       .replace(/[*_#>|]+/g, " ").replace(/\s+/g, " ").trim();
   }
 
+  // Streamed speech: start playing once what's buffered will last until the rest is made.
+  // West-4 makes speech at roughly real time (0.4-1.1x measured, slower when it's busy), so
+  // playing each bit the moment it lands runs dry every second or two: the choppy voice.
+  //   queued  seconds of audio waiting to play   left  seconds still to be made (estimated)
+  //   rate    seconds of audio made per second lately (0 = don't know yet)
+  //   lull    the longest wait between two bits so far: it comes in bursts ~1.5 s apart
+  // Gapless if queued >= time to make the rest - time to play it = left * (1/rate - 1),
+  // plus a lull's worth, since the next bit can always be a whole lull away.
+  const MAX_RATE = 0.95;                // west-4 never beat ~1.05x: trusting a fast start made gaps
+  const SECS_PER_CHAR = 0.065;          // measured 0.051-0.060 s of speech per character: a bit high is safe
+  function streamReady(queued, left, rate, lull) {
+    if (!rate) return false;
+    return queued >= Math.max(0, left * (1 / rate - 1)) + Math.max(0.5, lull + 0.3);
+  }
+
   // 0.1s of silence: what a tap plays so iOS lets this element play later on its own
   const SILENCE = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA";
 
@@ -128,12 +143,13 @@
       .then(r => r.ok ? r.blob() : Promise.reject()).then(b => URL.createObjectURL(b)).catch(() => null);
 
     // Chatterbox voices stream: raw 16-bit PCM as west-4 makes it, played back to back on the
-    // shared AudioContext -- talking in ~1s, no gaps between sentences. false = not streamed
-    // (another voice, server down, iOS audio not unlocked): use the sentence-at-a-time path.
+    // shared AudioContext, held back just long enough not to run dry (streamReady). false =
+    // not streamed (another voice, server down, iOS audio not unlocked): use the
+    // sentence-at-a-time path.
     async function sayStream(text, run) {
       const ac = ctx();
       if (ac.state !== "running" || !window.ReadableStream) return false;
-      const abort = new AbortController();
+      const abort = new AbortController(), t0 = performance.now();
       let r;
       try { r = await fetch(base + "/api/tts_stream?text=" + encodeURIComponent(text), { signal: abort.signal }); }
       catch { return false; }
@@ -142,7 +158,29 @@
       const reader = r.body.getReader(), playing = new Set();
       const stopAll = () => { abort.abort(); playing.forEach(s => { try { s.stop(); } catch {} }); };
       run.stopStream = stopAll;
-      let at = 0, got = 0, odd = null;
+      const est = Math.max(1, text.length * SECS_PER_CHAR);
+      let at = 0, got = 0, odd = null, pending = [], held = 0, started = false, firstMs = 0, gaps = 0, gapMs = 0;
+      const made = [];                               // [when (s), audio made so far (s)], the last ~3 s
+      let firstAt = 0, firstSecs = 0, lull = 0;     // when the first bit landed (+ how much it was), longest wait since
+      const madeRate = () => {                       // the slower of lately and overall: a burst lies
+        if (made.length < 2) return 0;
+        const [ta, aa] = made[0], [tb, ab] = made[made.length - 1];
+        if (tb - firstAt < 0.5 || tb - ta < 0.3) return 0;
+        return Math.min((ab - aa) / (tb - ta), (ab - firstSecs) / (tb - firstAt), MAX_RATE);
+      };
+      const flush = () => {                          // play what's been held, back to back
+        if (!started) { at = Math.max(at, ac.currentTime + 0.05); started = true; if (!firstMs) firstMs = performance.now() - t0; }
+        for (const buf of pending) {
+          const src = ac.createBufferSource();
+          src.buffer = buf;
+          src.connect(ac.destination);
+          src.start(at);
+          at += buf.duration;
+          playing.add(src);
+          src.onended = () => playing.delete(src);
+        }
+        pending = []; held = 0;
+      };
       try {
         while (!run.cut) {
           const { value, done } = await reader.read();
@@ -155,22 +193,28 @@
           const pcm = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
           const buf = ac.createBuffer(1, n, rate), ch = buf.getChannelData(0);
           for (let i = 0; i < n; i++) ch[i] = pcm.getInt16(i * 2, true) / 32768;
-          const src = ac.createBufferSource();
-          src.buffer = buf;
-          src.connect(ac.destination);
-          // a small cushion at the start (and after a hiccup) so it doesn't stutter
-          if (at < ac.currentTime) at = ac.currentTime + (got ? 0.05 : 0.25);
-          src.start(at);
-          at += buf.duration;
           got += n;
-          playing.add(src);
-          src.onended = () => playing.delete(src);
+          const now = performance.now() / 1000;
+          if (!firstAt) { firstAt = now; firstSecs = n / rate; }   // made before we were counting
+          if (made.length) lull = Math.max(lull, now - made[made.length - 1][0]);
+          made.push([now, got / rate]);
+          while (made.length > 2 && now - made[0][0] > 3) made.shift();
+          if (started && at < ac.currentTime) {      // ran dry anyway: hold again till it's safe
+            gaps++; gapMs += (ac.currentTime - at) * 1000;
+            started = false;
+          }
+          pending.push(buf); held += buf.duration;
+          const queued = held + (started ? at - ac.currentTime : 0);
+          if (started || streamReady(queued, Math.max(0, est - got / rate), madeRate(), lull)) flush();
         }
       } catch (e) {                                  // aborted (cut short) or the stream dropped
         if (!run.cut) log("stream dropped", { got, chars: text.length, message: String(e && e.message || e) });
       }
       if (run.cut) { stopAll(); return true; }
       if (!got) return false;
+      flush();                                       // all made: play whatever's still held
+      log("stream", { chars: text.length, secs: +(got / rate).toFixed(1), first_ms: Math.round(firstMs),
+                      gaps, gap_ms: Math.round(gapMs) });
       await new Promise(res => {                     // until it's done playing (or cut short)
         const timer = setTimeout(res, Math.max(0, at - ac.currentTime) * 1000 + 50);
         run.stopStream = () => { stopAll(); clearTimeout(timer); res(); };
@@ -205,8 +249,9 @@
       let stopPlay = () => {};
       v.sayDone = () => { run.cut = true; stopPlay(); if (run.stopStream) run.stopStream(); };   // a button press / stop cuts it short
       // the stream takes ~1000 chars at most: longer ("more") goes as a few pieces back to back
-      const pieces = [];
-      for (const s of chunks(text)) {
+      // as-is when it fits: the server may have started this exact text already (its head start)
+      const pieces = text.length <= 900 ? [text] : [];
+      if (!pieces.length) for (const s of chunks(text)) {
         if (pieces.length && (pieces[pieces.length - 1] + " " + s).length <= 900) pieces[pieces.length - 1] += " " + s;
         else pieces.push(s.slice(0, 900));
       }

@@ -246,6 +246,8 @@ $("#feed").onclick = e => {
 // ---- live updates ---------------------------------------------------------------------
 function arrived(it) {
   if (settings.muted.includes(it.project) || !localTalk) return;
+  // Quiet: nothing plays on its own -- not even into a conversation you started with Talk
+  if (settings.mode === "off") return;
   if (voice.on) return voice.incoming(it);
   if (settings.mode === "talk") voice.start([it]);
   else if (settings.mode === "read") say([it]);
@@ -273,7 +275,11 @@ function connect() {
       items = [m.item, ...items].slice(0, 100);
       render();
       arrived(m.item);
-    } else if (m.type === "settings") { settings = m.settings; render(); }
+    } else if (m.type === "settings") {
+      const quieted = settings.mode !== "off" && m.settings.mode === "off";
+      settings = m.settings; render();
+      if (quieted) { stopReading(); voice.stop(true); }   // Quiet means quiet, right now
+    }
     else if (m.type === "heard") { items.forEach(i => { if (m.ids.includes(i.id)) i.heard = true; }); render(); }
   };
 }
