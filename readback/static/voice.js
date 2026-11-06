@@ -115,19 +115,21 @@
       .replace(/[*_#>|]+/g, " ").replace(/\s+/g, " ").trim();
   }
 
-  // Streamed speech: start playing once what's buffered will last until the rest is made.
-  // West-4 makes speech at roughly real time (0.4-1.1x measured, slower when it's busy), so
-  // playing each bit the moment it lands runs dry every second or two: the choppy voice.
-  //   queued  seconds of audio waiting to play   left  seconds still to be made (estimated)
-  //   rate    seconds of audio made per second lately (0 = don't know yet)
-  //   lull    the longest wait between two bits so far: it comes in bursts ~1.5 s apart
-  // Gapless if queued >= time to make the rest - time to play it = left * (1/rate - 1),
-  // plus a lull's worth, since the next bit can always be a whole lull away.
-  const MAX_RATE = 0.95;                // west-4 never beat ~1.05x: trusting a fast start made gaps
-  const SECS_PER_CHAR = 0.065;          // measured 0.051-0.060 s of speech per character: a bit high is safe
-  function streamReady(queued, left, rate, lull) {
-    if (!rate) return false;
-    return queued >= Math.max(0, left * (1 / rate - 1)) + Math.max(0.5, lull + 0.3);
+  // Streamed speech. West-4 makes speech at about real time (0.4-1.1x measured, slower when
+  // it's busy), so the stream comes in barely ahead of playback. Holding back enough to never
+  // run dry took 4-9 s before the first word. Instead: start almost at once, play straight
+  // through, and when it's running short, wait at a natural pause (a breath between phrases,
+  // where a bit more silence goes unnoticed), never in the middle of a word.
+  //   START   seconds buffered before the first word, unless a phrase has already ended (an
+  //           opener like "Got it." comes whole): ~ the second bit from west-4
+  //   AHEAD   seconds that must be in past a pause to carry on through it (more when it's slow)
+  //   QUIET / PAUSE  what counts as a pause: 20 ms frames this quiet, this long in a row
+  // Measured on real replies: first word 2.3-2.5 s after the stream starts (1.3-1.4 s with a
+  // short opener) instead of 4-9 s, no cut words, 1-3 pauses a reply stretched by up to ~0.8 s.
+  const START = 0.7, AHEAD = 1.0, QUIET = 0.01, PAUSE = 0.12, LEAD = 0.3;
+  function aheadFor(rate, lull) {       // made at `rate` x real time, in bursts up to `lull` s apart:
+    const slow = rate > 0 ? 3.5 * (1 / rate - 1) + 0.3 : 0;   // a ~3.5 s phrase must not run dry
+    return Math.min(8, Math.max(AHEAD, lull + 0.3, slow));
   }
 
   // 0.1s of silence: what a tap plays so iOS lets this element play later on its own
@@ -173,8 +175,8 @@
       .then(r => r.ok ? r.blob() : Promise.reject()).then(b => URL.createObjectURL(b)).catch(() => null);
 
     // Chatterbox voices stream: raw 16-bit PCM as west-4 makes it, played back to back on the
-    // shared AudioContext, held back just long enough not to run dry (streamReady). false =
-    // not streamed (another voice, server down, iOS audio not unlocked): use the
+    // shared AudioContext; when it's running short it waits at a pause (see START/AHEAD).
+    // false = not streamed (another voice, server down, iOS audio not unlocked): use the
     // sentence-at-a-time path.
     async function sayStream(text, run) {
       const ac = ctx();
@@ -188,66 +190,110 @@
       const reader = r.body.getReader(), playing = new Set();
       const stopAll = () => { abort.abort(); playing.forEach(s => { try { s.stop(); } catch {} }); };
       run.stopStream = stopAll;
-      const est = Math.max(1, text.length * SECS_PER_CHAR);
-      let at = 0, got = 0, odd = null, pending = [], held = 0, started = false, firstMs = 0, gaps = 0, gapMs = 0;
+      const FRAME = Math.round(rate * 0.02), MINQ = Math.ceil(PAUSE / 0.02), lead = LEAD * rate;
+      // audio so far, from sample `from` on (what's been played and scanned is dropped as it grows)
+      let pcm = new Float32Array(rate * 10), from = 0, got = 0, odd = null;
+      let done = false, sent = 0, at = 0, started = false, firstMs = 0, gaps = 0, gapMs = 0, waits = 0, waitMs = 0;
+      const stops = [];                              // sample offsets where a pause is under way, in order
+      let next = 0, scanned = 0, quiet = 0;          // stops[next]: the first one past `sent`
       const made = [];                               // [when (s), audio made so far (s)], the last ~3 s
-      let firstAt = 0, firstSecs = 0, lull = 0;     // when the first bit landed (+ how much it was), longest wait since
+      let firstAt = 0, firstSecs = 0, lull = 0;     // when the first bit landed (+ how much), longest wait since
       const madeRate = () => {                       // the slower of lately and overall: a burst lies
         if (made.length < 2) return 0;
         const [ta, aa] = made[0], [tb, ab] = made[made.length - 1];
         if (tb - firstAt < 0.5 || tb - ta < 0.3) return 0;
-        return Math.min((ab - aa) / (tb - ta), (ab - firstSecs) / (tb - firstAt), MAX_RATE);
+        return Math.min((ab - aa) / (tb - ta), (ab - firstSecs) / (tb - firstAt));
       };
-      const flush = () => {                          // play what's been held, back to back
+      const take = (bytes, n) => {                   // append n samples, dropping what's no longer needed
+        if (got + n - from > pcm.length) {
+          const keep = Math.min(sent, scanned);
+          const big = new Float32Array(Math.max(pcm.length, 2 * (got + n - keep)));
+          big.set(pcm.subarray(keep - from, got - from)); pcm = big; from = keep;
+        }
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+        for (let i = 0; i < n; i++) pcm[got - from + i] = dv.getInt16(i * 2, true) / 32768;
+        got += n;
+      };
+      const scan = () => {                           // find the pauses in what's come in
+        for (; scanned + FRAME <= got; scanned += FRAME) {
+          let e = 0;
+          for (let i = scanned - from; i < scanned - from + FRAME; i++) e += pcm[i] * pcm[i];
+          if (Math.sqrt(e / FRAME) < QUIET) {
+            if (++quiet === MINQ && scanned > lead) stops.push(scanned - (MINQ - 3) * FRAME);   // 40 ms into it
+          } else quiet = 0;
+        }
+      };
+      const play = (to, fromPause) => {              // schedule samples sent..to, right after what's queued
+        if (to <= sent) return;
+        const now = ac.currentTime;
         if (!started) {
-          at = Math.max(at, ac.currentTime + 0.05); started = true;
-          if (!firstMs) { firstMs = performance.now() - t0; if (run.mark) run.mark(run.offset || 0); }
+          at = now + 0.05; started = true;
+          firstMs = performance.now() - t0; if (run.mark) run.mark(run.offset || 0);
+        } else if (at < now) {                       // it had stopped: at a pause (waited) or mid-word (a gap)
+          if (fromPause) { waits++; waitMs += (now - at) * 1000; } else { gaps++; gapMs += (now - at) * 1000; }
+          at = now + 0.03;
         }
-        for (const buf of pending) {
-          const src = ac.createBufferSource();
-          src.buffer = buf;
-          src.connect(ac.destination);
-          src.start(at);
-          at += buf.duration;
-          playing.add(src);
-          src.onended = () => playing.delete(src);
+        const buf = ac.createBuffer(1, to - sent, rate);
+        buf.getChannelData(0).set(pcm.subarray(sent - from, to - from));
+        const src = ac.createBufferSource();
+        src.buffer = buf;
+        src.connect(ac.destination);
+        src.start(at);
+        at += buf.duration;
+        playing.add(src);
+        src.onended = () => playing.delete(src);
+        sent = to;
+        while (next < stops.length && stops[next] <= sent) next++;
+      };
+      let atPause = false, holdAt = -1;              // what's been sent ends at a pause; waiting there
+      const pump = () => {
+        if (!started && !(done || got >= START * rate || stops.length)) return;
+        const ahead = aheadFor(madeRate(), lull) * rate;
+        // ran dry mid-word anyway (west-4 slowed down): wait for a cushion before going on,
+        // rather than playing each bit as it lands and stuttering
+        if (started && holdAt < 0 && !atPause && at < ac.currentTime) holdAt = sent;
+        if (holdAt >= 0) {                           // go on only with enough behind it
+          if (!(done || got >= holdAt + ahead)) return;
+          holdAt = -1;
         }
-        pending = []; held = 0;
+        // with no pause found yet, stop short of a quiet stretch that may turn into one
+        const settled = done ? got : scanned - quiet * FRAME;
+        for (;;) {
+          const p = next < stops.length ? stops[next] : Infinity;
+          if (p > got) {
+            const to = Math.min(got, settled);
+            if (to > sent) { play(to, atPause); atPause = false; }
+            return;
+          }
+          play(p, atPause); atPause = true;
+          if (!(done || got >= p + ahead)) { holdAt = p; return; }
+        }
       };
       try {
         while (!run.cut) {
-          const { value, done } = await reader.read();
-          if (done) break;
+          const { value, done: end } = await reader.read();
+          if (end) break;
           let bytes = value;
           if (odd) { bytes = new Uint8Array(odd.length + value.length); bytes.set(odd); bytes.set(value, odd.length); }
           odd = bytes.length % 2 ? bytes.slice(-1) : null;
           const n = bytes.length >> 1;
           if (!n) continue;
-          const pcm = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
-          const buf = ac.createBuffer(1, n, rate), ch = buf.getChannelData(0);
-          for (let i = 0; i < n; i++) ch[i] = pcm.getInt16(i * 2, true) / 32768;
-          got += n;
+          take(bytes, n);
           const now = performance.now() / 1000;
           if (!firstAt) { firstAt = now; firstSecs = n / rate; }   // made before we were counting
           if (made.length) lull = Math.max(lull, now - made[made.length - 1][0]);
           made.push([now, got / rate]);
           while (made.length > 2 && now - made[0][0] > 3) made.shift();
-          if (started && at < ac.currentTime) {      // ran dry anyway: hold again till it's safe
-            gaps++; gapMs += (ac.currentTime - at) * 1000;
-            started = false;
-          }
-          pending.push(buf); held += buf.duration;
-          const queued = held + (started ? at - ac.currentTime : 0);
-          if (started || streamReady(queued, Math.max(0, est - got / rate), madeRate(), lull)) flush();
+          scan(); pump();
         }
       } catch (e) {                                  // aborted (cut short) or the stream dropped
         if (!run.cut) log("stream dropped", { got, chars: text.length, message: String(e && e.message || e) });
       }
       if (run.cut) { stopAll(); return true; }
       if (!got) return false;
-      flush();                                       // all made: play whatever's still held
+      done = true; pump();                           // all made: play the rest
       log("stream", { chars: text.length, secs: +(got / rate).toFixed(1), first_ms: Math.round(firstMs),
-                      gaps, gap_ms: Math.round(gapMs) });
+                      gaps, gap_ms: Math.round(gapMs), waits, wait_ms: Math.round(waitMs) });
       await new Promise(res => {                     // until it's done playing (or cut short)
         const timer = setTimeout(res, Math.max(0, at - ac.currentTime) * 1000 + 50);
         run.stopStream = () => { stopAll(); clearTimeout(timer); res(); };

@@ -281,19 +281,28 @@ def prompt_question(session_id: str) -> tuple[str, list[str]] | None:
         return None
 
 
-def summarize(prompt: str, reply: str) -> str:
+def opening(reply: str, limit: int = 400) -> str:
+    """The first couple of sentences, cut at a word if they run long."""
+    out = " ".join(re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])", plain(reply))[:2])
+    return out if len(out) <= limit else out[:limit].rsplit(" ", 1)[0] + "..."
+
+
+def summarize(prompt: str, reply: str, quick: bool = False) -> str:
+    """The gist for the card (and for "N replies waiting"). quick: no summarizer (~4 s) --
+    the main session's reply is read whole, so its card just gets the opening."""
     said = re.findall(r"^\s*SAY:\s*(.+)$", reply, re.M)   # the truck assistant writes its own
     if said:
         return plain(said[-1])
     if len(plain(reply)) <= SHORT:
         return plain(reply)
+    if quick:
+        return opening(reply)
     body = SUMMARY_PROMPT.format(prompt=prompt[:1500] or "(unknown)", reply=reply[-MAX_INPUT:])
     try:
         return haiku(body)
     except Exception as e:
         log.warning("summarizer failed: %s", e)
-    # fallback: the first couple of sentences of the reply
-    return " ".join(re.split(r"(?<=[.!?])\s+", plain(reply))[:2])[:400]
+    return opening(reply)                       # fallback: the first couple of sentences
 
 
 # ---- hook handling --------------------------------------------------------------------
@@ -319,10 +328,12 @@ def handle_hook(h: dict):
         if not reply.strip():
             return
         kind = "done"
-        summary = summarize(prompt, reply)
+        name = session_name(h.get("session_id", ""))
+        summary = summarize(prompt, reply, quick=name == MAIN)
     else:
         return
-    name = session_name(h.get("session_id", ""))
+    if event != "Stop":
+        name = session_name(h.get("session_id", ""))
     # not the main session (and others are off): on the feed, already heard, never voiced
     quiet = not settings.get("others") and name != MAIN
     item = {
@@ -353,6 +364,17 @@ def handle_hook(h: dict):
             Speech.release_held()               # an older reply nobody joined: this one now
             Speech.get(spoken(item), settings["voice"])
     broadcast({"type": "item", "item": item})
+    if kind == "done" and name == MAIN and summary == opening(reply) and summary != plain(reply):
+        # the card's gist, made after the voice has started (the summarizer takes ~4 s):
+        # the opening alone can miss where a long reply ends up
+        threading.Thread(target=better_summary, args=(item, prompt, reply), daemon=True).start()
+
+
+def better_summary(item: dict, prompt: str, reply: str):
+    gist = summarize(prompt, reply)
+    with lock:
+        item["summary"] = gist
+        save()
 
 
 def add_you(session_id: str, text: str):
@@ -556,6 +578,23 @@ def pieces(text: str, size: int) -> list[str]:
     return out or [text]
 
 
+ABBREV = {"dr", "mr", "mrs", "ms", "st", "no", "vs", "etc", "eg", "ie", "approx", "jr", "sr", "inc", "co", "ft", "mt"}
+OPENER = 20      # a first sentence this short ("Got it.") is made on its own: heard ~1.1-1.4 s in,
+                 # not ~2.3 s. West-4's first bit is ~0.65 s of speech, so a longer one gains nothing
+GAP = 0.15       # seconds of silence after each piece: the phone sees a pause there right away
+
+
+def speech_pieces(text: str) -> list[str]:
+    """pieces(), with a short opening sentence ("Got it.", "On it.") on its own:
+    west-4 makes it whole in ~1.3 s, and the phone can play it while the rest starts."""
+    first = re.match(r"[^.!?]+[.!?]+[\"')\]]*\s+", text)
+    last = first and re.search(r"(\w+)\W*$", first.group())   # "Dr." / "e.g." / "No." aren't a sentence
+    if (first and len(first.group().strip()) <= OPENER and text[first.end():].strip()
+            and not (last and (len(last.group(1)) == 1 or last.group(1).lower() in ABBREV))):
+        return [first.group().strip()] + pieces(text[first.end():], PIECE)
+    return pieces(text, PIECE)
+
+
 # west-4 makes speech at about real time when it's making one thing, half that when it's
 # making two -- and then every stream runs dry and the voice stutters. So: one at a time.
 _west4 = threading.Semaphore(1)
@@ -617,7 +656,11 @@ class Speech:
             with _west4:
                 if self._stopped():               # skipped while it waited its turn
                     raise RuntimeError("nobody listening")
-                for piece in pieces(self.text, PIECE):   # west-4 takes ~1000 chars a go
+                for n, piece in enumerate(speech_pieces(self.text)):   # west-4 takes ~1000 chars a go
+                    if n:                         # a beat between pieces, sent the moment one ends
+                        with self.cv:
+                            self.chunks.append(bytes(2 * int(float(self.rate or 24000) * GAP)))
+                            self.cv.notify_all()
                     with urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": piece, "voice": self.voice[3:]}),
                                  timeout=30) as up:
                         self.ctype = up.headers.get("Content-Type", self.ctype)
