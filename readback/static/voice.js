@@ -6,7 +6,8 @@
  * the mic, with a beep, to answer the last one. What you say goes to
  * that agent (Claude session, via herdr on the laptop). A permission prompt takes yes / no /
  * always. Say "skip" / "repeat" / "more" / "stop" instead of an answer. Tap the screen when
- * you're done talking to send right away.
+ * you're done talking to send right away. (Talk and Read now both just read; Talk only
+ * decides what gets read.)
  *
  *   const v = ReadbackVoice(base, { state(title, detail, cls), done(), heard(item) })
  *   v.unlock()                 call from a tap: iOS only plays audio a tap allowed once
@@ -21,8 +22,8 @@
  *                              in Quiet, that answer is the one thing that gets read
  *   ReadbackVoice.modeCommand(text)   "talk mode" / "quiet mode" -> "talk" / "off" / null
  *
- * While it talks, a tap cuts it off, and so does saying "stop" / "quiet" (barge-in, when the
- * mic is already open; see bargeIn).
+ * While it talks, a tap cuts it off, and so does saying "stop" / "quiet" -- that only while a
+ * mic he opened (a tap to answer) is still live; see bargeIn.
  */
 (function () {
   const clean = text => text.toLowerCase().replace(/[^a-z0-9' ]/g, "").replace(/\s+/g, " ").trim();
@@ -561,15 +562,16 @@
       return say(how.choice === "no" ? `Told ${who(it)} no.` : how.choice ? "Approved." : `Told ${who(it)}.`);
     }
 
-    // read one (or not), then wait for your call on it
+    // read one, and that's it: it never listens on its own (no beep, no mic) -- he says when he
+    // talks. read=false: he asked to answer it (a tap, the knob, a button): take his call on it.
     async function converse(it, read) {
       v.last = it;
-      v.typed = null;                    // a press left over from the last one isn't for this one
       if (read) {
+        v.typed = null;                  // a press left over from the last one isn't for this one
         ui.state(`${who(it)} says`, it.summary, "reading");
         await say(spoken(it));
         heard(it);
-        return;            // no listening (or beep) after a reply: the mic opens only when he asks (tap/knob)
+        if (!v.typed) return;            // a button pressed while it read ("yes", "repeat"): take it
       }
       const blocked = it.kind === "blocked";
       // answered on the laptop while we're on it: drop it
@@ -600,6 +602,7 @@
             try { text = await listen(blocked ? 20000 : 8000); }   // only a question waits long
             catch (e) { log("error", { message: String(e && e.message || e) }); if (v.on) await say("I couldn't hear that. " + (e.message || "")); return; }
           }
+          const button = !!v.typed;
           if (v.typed) { text = v.typed; v.typed = null; }   // a button instead of your voice
           if (!v.on || gone) return;
           if (!text) { if (blocked) await say("Didn't hear anything. Moving on."); return; }
@@ -612,7 +615,7 @@
           const c = command(text);
           if (c === "skip") return;
           if (c === "stop") { stop(true); await say("Voice off."); return; }
-          if (c === "repeat") { ui.state(who(it), it.summary, "reading"); await say(spoken(it)); continue; }
+          if (c === "repeat") { ui.state(who(it), it.summary, "reading"); await say(spoken(it)); if (button) return; continue; }
           if (c === "explain") {                         // plainer, from the whole reply
             ui.state(who(it), "Explaining", "reading");
             let plainer = "";
@@ -621,6 +624,7 @@
               if (r.ok) plainer = (await r.json()).text || "";
             } catch {}
             await say(plainer || plainText(it.text).slice(0, 600) || spoken(it));
+            if (button) return;            // he used a button, not the mic: don't open it for him
             continue;
           }
           if (!blocked && thanks(text)) { heard(it); return; }   // ("ok" on a prompt is a yes)
@@ -629,6 +633,7 @@
             ui.state(who(it), "Reading the whole reply", "reading");
             await say(full.length > 1500 ? full.slice(0, 1500) + ". That's the first part, the rest is on the screen."
                                          : full || "There's nothing more.");
+            if (button) return;
             continue;
           }
           if (blocked) {
@@ -749,7 +754,7 @@
           player.pause();
           if ("speechSynthesis" in window) speechSynthesis.cancel();
           v.sayDone();
-        }
+        } else if (v.waiting) v.waiting("talk");                 // after a reply: it's for that one
       },
       expectAnswer,
       wantsAnswer,

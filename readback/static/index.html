@@ -125,7 +125,7 @@ const $ = s => document.querySelector(s);
 const HINTS = {
   off: "Quiet. Nothing talks on its own -- only the answer to something you asked. Tap it while it talks (or say stop) to cut it off.",
   read: "Each new answer gets read out loud.",
-  talk: "Reads each answer and waits for your call: answer it, yes / no on permission prompts, or skip, repeat, more. Tap or say stop to cut it off.",
+  talk: "Reads each answer, then stops. Tap to answer it (yes / no on permission prompts, or skip, repeat, more). Tap to cut it off.",
 };
 let items = [], settings = { mode: "off", muted: [] };
 let speaking = null, unlocked = false;
