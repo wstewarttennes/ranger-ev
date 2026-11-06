@@ -13,7 +13,7 @@ Clients (the phone web app in static/, the truck dashboard, an iOS Shortcut) rea
   POST /api/heard   {"ids": [...]}
   GET/POST /api/settings          {"mode": "off"|"read"|"talk", "muted": [project, ...]}
                                   off = quiet until asked, read = read each new answer aloud,
-                                  talk = read it, then listen for your answer (phone + truck)
+                                  talk = read it aloud; the mic opens only when you tap/knob to answer
   POST /api/reply   {"text"}      answer the last thing /api/next read (the iOS Shortcut's
                                   Dictate Text step) -> {"spoken": "Sent to goblin."}
   POST /api/transcribe            audio (audio/mp4 from iOS, audio/webm) -> {"text"}, via the
@@ -39,6 +39,7 @@ import hashlib
 import importlib.util
 import io
 import uuid
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -554,21 +555,50 @@ def _kokoro_wav(text: str, voice: str, speed: float) -> bytes:
 
 
 def _chatterbox(text: str, voice: str) -> bytes:
-    with _west4, urlopen(f"{CHATTERBOX}/tts?" + urlencode({"text": text, "voice": voice[3:]}), timeout=60) as r:
-        return r.read()
+    """One wav of `text`, made a short piece at a time (long text makes west-4 babble), with
+    the same beat between pieces as the stream."""
+    frames, params = [], None
+    with _west4:
+        for piece in speech_pieces(text):
+            with urlopen(f"{CHATTERBOX}/tts?" + urlencode({"text": piece, "voice": voice[3:]}), timeout=60) as r:
+                w = wave.open(io.BytesIO(r.read()))
+                params = params or w.getparams()
+                if frames:
+                    frames.append(bytes(w.getsampwidth() * w.getnchannels() * int(w.getframerate() * GAP)))
+                frames.append(w.readframes(w.getnframes()))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setparams(params)
+        out.writeframes(b"".join(frames))
+    return buf.getvalue()
 
 
-PIECE = 900
+# Chatterbox babbles on long text. Measured (whisper, % of words right) on one real reply:
+# 75 chars 100, 263: 85, 436: 99, 598: 59, 888: 6 -- and with 200-char pieces whole replies
+# came out 93-98%. So: sentence-sized pieces.
+PIECE = 250
+TAIL = 40          # a long sentence's leftover bit shorter than this rides with the piece before
+
+
+def sentences(text: str) -> list[str]:
+    """Split after . ! ? that end a sentence (followed by a space or the end), so "2.9" and
+    "v2.5" stay whole."""
+    return [m.strip() for m in re.findall(r".+?(?:[.!?]+[\"')\]]*(?=\s|$)|$)", text, re.S) if m.strip()]
 
 
 def pieces(text: str, size: int) -> list[str]:
-    """Text in pieces of at most `size` chars, broken between sentences where it can."""
+    """Text in pieces of at most `size` chars, broken between sentences where it can; a
+    sentence longer than that at its last comma / semicolon / dash (or else space) that fits."""
     out: list[str] = []
-    for sentence in re.findall(r"[^.!?]+(?:[.!?]+[\"')\]]*|$)\s*", text) or [text]:
-        sentence = sentence.strip()
-        while len(sentence) > size:                    # one huge sentence: break it at a space
-            cut = sentence.rfind(" ", 0, size) if " " in sentence[:size] else size
-            out.append(sentence[:cut]); sentence = sentence[cut:].strip()
+    for sentence in sentences(text) or [text]:
+        while len(sentence) > size:
+            head = sentence[:size]
+            cut = max(head.rfind(", "), head.rfind("; "), head.rfind(" - "), head.rfind(" — "))
+            cut = cut + 1 if cut > size // 2 else (head.rfind(" ") if " " in head else size)
+            rest = sentence[cut:].strip()
+            if len(rest) < TAIL:                    # don't leave a word or two on its own
+                break
+            out.append(sentence[:cut].strip()); sentence = rest
         if not sentence:
             continue
         if out and len(out[-1]) + 1 + len(sentence) <= size:
@@ -656,24 +686,33 @@ class Speech:
             with _west4:
                 if self._stopped():               # skipped while it waited its turn
                     raise RuntimeError("nobody listening")
-                for n, piece in enumerate(speech_pieces(self.text)):   # west-4 takes ~1000 chars a go
+                for n, piece in enumerate(speech_pieces(self.text)):   # short pieces: long text makes west-4 babble
                     if n:                         # a beat between pieces, sent the moment one ends
                         with self.cv:
                             self.chunks.append(bytes(2 * int(float(self.rate or 24000) * GAP)))
                             self.cv.notify_all()
-                    with urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": piece, "voice": self.voice[3:]}),
-                                 timeout=30) as up:
-                        self.ctype = up.headers.get("Content-Type", self.ctype)
-                        self.rate = up.headers.get("X-Sample-Rate", self.rate)
-                        while not self._stopped():
-                            chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
-                            if not chunk:
-                                break
-                            with self.cv:
-                                self.chunks.append(chunk)
-                                self.cv.notify_all()
-                        else:
-                            raise RuntimeError("nobody listening")
+                    for attempt in (1, 2):         # a hiccup before any of a piece came: try it again
+                        got = 0
+                        try:
+                            with urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": piece, "voice": self.voice[3:]}),
+                                         timeout=30) as up:
+                                self.ctype = up.headers.get("Content-Type", self.ctype)
+                                self.rate = up.headers.get("X-Sample-Rate", self.rate)
+                                while not self._stopped():
+                                    chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
+                                    if not chunk:
+                                        break
+                                    got += len(chunk)
+                                    with self.cv:
+                                        self.chunks.append(chunk)
+                                        self.cv.notify_all()
+                                else:
+                                    raise RuntimeError("nobody listening")
+                            break
+                        except Exception as e:
+                            if got or attempt == 2 or str(e) == "nobody listening":
+                                raise
+                            log.warning("tts stream piece %d: %s, trying again", n, e)
         except Exception as e:
             self.failed = str(e) or type(e).__name__
             if self.failed != "nobody listening":
