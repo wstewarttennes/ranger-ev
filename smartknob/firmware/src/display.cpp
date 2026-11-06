@@ -162,7 +162,8 @@ static const int16_t LEAD_SMALL = 15, LEAD_BIG = 20;   // mark diameter + gap
 
 static void drawMark(char m, const Placed &p, int16_t lead) {
   if (!m) return;
-  int16_t r = (lead - 7) / 2, cx = p.ink_left + r, cy = (p.top + p.bottom) / 2;
+  // r + 1: the spinner's arc is 1px bigger than the dots, keep it inside the lead too
+  int16_t r = (lead - 7) / 2 - 1, cx = p.ink_left + r + 1, cy = (p.top + p.bottom) / 2;
   if (m == 'd') gfx->fillCircle(cx, cy, r, C_DONE);
   else if (m == 'b') gfx->fillCircle(cx, cy, r, C_BLOCKED);
   else if (m == 'w') {

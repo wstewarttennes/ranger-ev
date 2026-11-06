@@ -61,6 +61,10 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) radii.push_back(atoi(argv[i]));
   std::vector<std::string> labels;
   for (std::string l; std::getline(std::cin, l);) if (!l.empty()) labels.push_back(l);
+  if (labels.empty() || radii.empty()) {
+    fprintf(stderr, "no labels or no radius: nothing checked\n");
+    return 2;
+  }
   MenuFonts fonts{{&FreeSansBold24pt7b, &FreeSansBold18pt7b, &FreeSansBold12pt7b, &FreeSans9pt7b}, &FreeSans9pt7b};
   const std::string longest = "Bookmark this moment", status = "triple-tap again to close session";
   int failures = 0;

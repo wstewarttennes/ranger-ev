@@ -192,6 +192,7 @@ void reportFoc() {
 // One alignment attempt. `align_volts` < the default only for testing a failure.
 bool align(float align_volts) {
   foc.tries++;
+  Direction known = motor.sensor_direction;
   motor.sensor_direction = Direction::UNKNOWN;   // redo both: direction + electrical zero
   motor.zero_electric_angle = NOT_SET;
   motor.voltage_sensor_align = align_volts;
@@ -202,6 +203,9 @@ bool align(float align_volts) {
   if (!found) {
     foc.ok = false;
     foc.why = "no-movement";     // initFOC already disabled the motor
+    // it bailed before finding a direction, and shaft angle = direction * encoder: put back the
+    // last one found, or position would freeze too (first boot: none yet, frozen until a retry works)
+    if (motor.sensor_direction == Direction::UNKNOWN) motor.sensor_direction = known;
   } else {
     // self-check: push +CHECK_VOLTS, it must turn the shaft forward; then back to where it was
     motor.loopFOC();
@@ -218,8 +222,10 @@ bool align(float align_volts) {
   FRAME = DIR * (motor.sensor_direction == Direction::CCW ? -1 : 1);
   detent_center = FRAME * motor.shaft_angle;
   foc.failed_tries = foc.ok ? 0 : foc.failed_tries + 1;
-  // back off while it keeps failing (each try blocks ~3s and twitches the knob): 3s, 10s, then 30s
-  foc.retry_at = millis() + (foc.failed_tries <= 2 ? 3000 : foc.failed_tries <= 4 ? 10000 : 30000);
+  // back off while it keeps failing (each try blocks ~4s and twitches the knob): 3s, 10s, 30s, and
+  // after 10 in a row (a broken motor, not a hand) every 5 min
+  foc.retry_at = millis() + (foc.failed_tries <= 2 ? 3000 : foc.failed_tries <= 4 ? 10000
+                             : foc.failed_tries <= 10 ? 30000 : 300000);
   reportFoc();
   return foc.ok;
 }
@@ -276,7 +282,9 @@ void loop() {
     powerDown();
   }
 
-  // a failed alignment = no clicks: keep retrying (hands off by then, or the bump is over)
+  // a failed alignment = no clicks: keep retrying (hands off by then, or the bump is over).
+  // A try blocks the loop ~4s; serial lines wait in the 4096-byte RX buffer, and the host
+  // resends the screen on every "foc" line anyway.
   if (!foc.ok && (int32_t)(millis() - foc.retry_at) >= 0 && align()) {
     updateDerivative();
     last_reported = INT32_MIN;
