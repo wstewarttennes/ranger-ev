@@ -330,6 +330,8 @@ def handle_hook(h: dict):
         "project": project, "cwd": cwd, "session_id": h.get("session_id", ""),
         "who": who_for(h.get("session_id", ""), project, name),
         "prompt": prompt[:2000], "summary": summary, "text": reply[-20000:], "heard": quiet,
+        # the main session's whole reply is what's read (like reading the chat); others: the gist
+        **({"say": speakable(reply)} if kind == "done" and name == MAIN else {}),
         "options": options if kind == "blocked" else [],
     }
     with lock:
@@ -437,10 +439,40 @@ def who_for(session_id: str, project: str, name: str | None = None) -> str:
 
 
 def spoken(item: dict) -> str:
+    """What gets said: the main session's whole reply as-is (it's the one voice you talk with),
+    anyone else's gist with who it's from. voice.js has the same."""
+    if item.get("say"):
+        return item["say"]
     s = item["summary"].strip()
     if not s.endswith((".", "?", "!")):
         s += "."
-    return f"{item.get('who') or item['project']}: {s}"   # always says who's talking
+    return f"{item.get('who') or item['project']}: {s}"
+
+
+SAY_MAX = 1500
+
+
+def speakable(reply: str) -> str:
+    """A reply as it should sound read out: no code, links, paths, markdown or SAY: tags, cut
+    at a sentence near SAY_MAX (the rest stays on the screen)."""
+    t = re.sub(r"^\s*SAY:\s*", "", reply, flags=re.M)
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    t = re.sub(r"https?://\S+?(?=[.,;:!?)]*(?:\s|$))", "a link", t)
+    t = re.sub(r"^\s*[-*+]\s+", "", t, flags=re.M)                   # list bullets
+    # paths: src/web/voice-tab.js -> "voice-tab", ~/dev/ranger/ -> nothing (not "mi/kWh", "and/or")
+    path = re.compile(r"(?<![\w.])[~.]?/?(?:[\w.@-]+/)+([\w@-]*)(\.[A-Za-z]\w*)?")
+    def short(m):
+        whole = m.group(0)
+        if whole.startswith(("~", "/", "./")) or whole.count("/") >= 2 or m.group(2):
+            return m.group(1)
+        return whole
+    t = path.sub(short, t)
+    t = plain(t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)                          # what a cut path left behind
+    if len(t) <= SAY_MAX:
+        return t
+    cut = max(t.rfind(e, 0, SAY_MAX) for e in (". ", "? ", "! "))
+    return (t[:cut + 1] if cut > SAY_MAX // 2 else t[:SAY_MAX].rsplit(" ", 1)[0] + ".") + " The rest is on the screen."
 
 
 # ---- a natural voice (Kokoro, runs here) -----------------------------------------------
@@ -504,6 +536,26 @@ def _chatterbox(text: str, voice: str) -> bytes:
         return r.read()
 
 
+PIECE = 900
+
+
+def pieces(text: str, size: int) -> list[str]:
+    """Text in pieces of at most `size` chars, broken between sentences where it can."""
+    out: list[str] = []
+    for sentence in re.findall(r"[^.!?]+(?:[.!?]+[\"')\]]*|$)\s*", text) or [text]:
+        sentence = sentence.strip()
+        while len(sentence) > size:                    # one huge sentence: break it at a space
+            cut = sentence.rfind(" ", 0, size) if " " in sentence[:size] else size
+            out.append(sentence[:cut]); sentence = sentence[cut:].strip()
+        if not sentence:
+            continue
+        if out and len(out[-1]) + 1 + len(sentence) <= size:
+            out[-1] += " " + sentence
+        else:
+            out.append(sentence)
+    return out or [text]
+
+
 # west-4 makes speech at about real time when it's making one thing, half that when it's
 # making two -- and then every stream runs dry and the voice stutters. So: one at a time.
 _west4 = threading.Semaphore(1)
@@ -536,7 +588,7 @@ class Speech:
 
     @classmethod
     def get(cls, text: str, voice: str) -> "Speech":
-        text = text[:1000]
+        text = text[:2000]
         k = cls.key(text, voice)
         with cls.lock:
             s = cls.live.get(k)
@@ -565,19 +617,20 @@ class Speech:
             with _west4:
                 if self._stopped():               # skipped while it waited its turn
                     raise RuntimeError("nobody listening")
-                with urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": self.text, "voice": self.voice[3:]}),
-                             timeout=30) as up:
-                    self.ctype = up.headers.get("Content-Type", self.ctype)
-                    self.rate = up.headers.get("X-Sample-Rate", self.rate)
-                    while not self._stopped():
-                        chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
-                        if not chunk:
-                            break
-                        with self.cv:
-                            self.chunks.append(chunk)
-                            self.cv.notify_all()
-                    else:
-                        raise RuntimeError("nobody listening")
+                for piece in pieces(self.text, PIECE):   # west-4 takes ~1000 chars a go
+                    with urlopen(f"{CHATTERBOX}/stream?" + urlencode({"text": piece, "voice": self.voice[3:]}),
+                                 timeout=30) as up:
+                        self.ctype = up.headers.get("Content-Type", self.ctype)
+                        self.rate = up.headers.get("X-Sample-Rate", self.rate)
+                        while not self._stopped():
+                            chunk = up.read1(16384) if hasattr(up, "read1") else up.read(4096)
+                            if not chunk:
+                                break
+                            with self.cv:
+                                self.chunks.append(chunk)
+                                self.cv.notify_all()
+                        else:
+                            raise RuntimeError("nobody listening")
         except Exception as e:
             self.failed = str(e) or type(e).__name__
             if self.failed != "nobody listening":
@@ -730,6 +783,28 @@ def send_to_session(session_id: str, text: str):
         raise LookupError("that session isn't open anymore")
     herdr("pane", "send-text", pane, text)
     herdr("pane", "send-keys", pane, "enter")
+
+
+# "talk mode" / "quiet mode", said instead of an answer: flips the mode, never reaches an agent.
+# voice.js (ReadbackVoice.modeCommand) has the same.
+MODE_WORDS = re.compile(r"(?:(?:switch|go|change|turn) (?:to |on |into )?)?(?:(talk|talking|conversation)|(quiet|silent)) mode"
+                        r"|go (quiet)|(?:be )?(quiet) (?:now|please)")
+
+
+def mode_command(text: str) -> str | None:
+    t = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9' ]", "", text.lower())).strip()   # = voice.js clean()
+    t = re.sub(r"^(ok|okay|hey|please) ", "", t)
+    m = MODE_WORDS.fullmatch(t) if len(t.split()) <= 5 else None
+    if not m:
+        return None
+    return "talk" if m.group(1) else "off"
+
+
+def set_mode(mode: str):
+    with lock:
+        settings["mode"] = mode
+        save()
+    broadcast({"type": "settings", "settings": settings})
 
 
 def yes_no(text: str) -> str | None:
@@ -933,6 +1008,9 @@ class Handler(BaseHTTPRequestHandler):
             it = last_read
             if not text:
                 return self.send(200, {"spoken": "Didn't catch anything, nothing sent."})
+            if mode := mode_command(text):
+                set_mode(mode)
+                return self.send(200, {"spoken": "Talk mode." if mode == "talk" else "Quiet mode."})
             if it is None:
                 return self.send(200, {"spoken": "Nothing to answer yet."})
             if it["kind"] == "blocked":
@@ -972,6 +1050,9 @@ class Handler(BaseHTTPRequestHandler):
             text = (b.get("text") or "").strip()
             if not text or not b.get("session_id"):
                 return self.send(400, {"error": "session_id and text needed"})
+            if mode := mode_command(text):
+                set_mode(mode)
+                return self.send(200, {"ok": True, "mode": mode})
             with lock:
                 who = next((i.get("who") or i["project"] for i in reversed(items)
                             if i["session_id"] == b["session_id"] and i["kind"] != "you"), "agent")
@@ -986,7 +1067,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(502, {"error": str(e)})
             log.info("sent to %s: %s", b["session_id"][:8], text)
             add_you(b["session_id"], text)
-            return self.send(200, {"ok": True, "to": who_for(target, "agent")})
+            return self.send(200, {"ok": True, "to": who_for(target, "agent"), "session_id": target})
         if url.path == "/api/explain":       # {id}: that item again, plainer ("what do you need?")
             it_id = self.body().get("id", "")
             with lock:
@@ -1039,7 +1120,9 @@ class Handler(BaseHTTPRequestHandler):
             last_read = new[-1]
             broadcast({"type": "heard", "ids": [it["id"] for it in new]})
         if qs.get("format", ["json"])[0] == "text":
-            text = " ".join(spoken(it) for it in new) if new else "Nothing new from the agents."
+            # one: all of it; several: each one's gist (whole replies back to back run long)
+            text = (spoken(new[0]) if len(new) == 1 else " ".join(spoken({**it, "say": ""}) for it in new)) \
+                if new else "Nothing new from the agents."
             return self.send(200, text, "text/plain; charset=utf-8")
         return self.send(200, {"items": new})
 

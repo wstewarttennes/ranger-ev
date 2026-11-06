@@ -15,6 +15,13 @@
  *   v.speak(text)              just say something (Promise)
  *   v.press(words)             a button: same as saying it ("yes", "skip", "2"...), cuts reading short
  *   v.tap(); v.stop(); v.on
+ *   v.expectAnswer(sid)        you just asked that session something (null: the main one)
+ *   v.wantsAnswer(item)        is this the answer to it? (once: true, then it's used up) --
+ *                              in Quiet, that answer is the one thing that gets read
+ *   ReadbackVoice.modeCommand(text)   "talk mode" / "quiet mode" -> "talk" / "off" / null
+ *
+ * While it talks, a tap cuts it off, and so does saying "stop" / "quiet" (barge-in, when the
+ * mic is already open; see bargeIn).
  */
 (function () {
   const clean = text => text.toLowerCase().replace(/[^a-z0-9' ]/g, "").replace(/\s+/g, " ").trim();
@@ -33,6 +40,28 @@
     if (t.split(" ").length > 5) return null;
     for (const [k, re] of COMMANDS) if (re.test(t)) return k;
     return null;
+  }
+
+  // "talk mode" / "quiet mode" said instead of an answer (server.py mode_command has the same)
+  const MODE_WORDS = /^(?:(?:switch|go|change|turn) (?:to |on |into )?)?(?:(talk|talking|conversation)|(quiet|silent)) mode$|^go (quiet)$|^(?:be )?(quiet) (?:now|please)$/;
+  function modeCommand(text) {
+    const t = clean(text).replace(/^(ok|okay|hey|please) /, "");
+    const m = t.split(" ").length <= 5 && t.match(MODE_WORDS);
+    return !m ? null : m[1] ? "talk" : "off";
+  }
+  // said over the voice to cut it off (barge-in): only these, said on their own
+  const CUT = /^(stop|stop it|stop talking|ok stop|okay stop|quiet|be quiet|shh+|shush|hush|enough|hold on|wait|pause|shut up)$/;
+
+  // what something said over the voice means: cut it off (and maybe flip the mode), or nothing.
+  // A stop word in the voice's own words near where it's reading (`where`, in chars) is the
+  // mic hearing the speaker, not him.
+  function bargeVerdict(said, text, where) {
+    const t = clean(said), mode = modeCommand(said);
+    if (mode) return { cut: true, mode, own: false };
+    if (!t || !CUT.test(t)) return { cut: false, own: false };
+    const near = clean(text.slice(Math.max(0, where - 300), where + 250));   // ~15 s back, ~14 s ahead
+    const own = new RegExp(`\\b${t}\\b`).test(near);
+    return { cut: !own, own };
   }
 
   // "thanks" / "cool" / "got it": done with this one, nothing to send (it'd burn an agent turn)
@@ -74,6 +103,7 @@
   const who = it => it.who || it.project || "agent";
 
   function spoken(it) {
+    if (it.say) return it.say;                                  // the main session: its whole reply
     let s = (it.summary || "").trim();
     if (!/[.?!]$/.test(s)) s += ".";
     return `${who(it)}: ${s}`;                                  // always says who's talking
@@ -169,7 +199,10 @@
         return Math.min((ab - aa) / (tb - ta), (ab - firstSecs) / (tb - firstAt), MAX_RATE);
       };
       const flush = () => {                          // play what's been held, back to back
-        if (!started) { at = Math.max(at, ac.currentTime + 0.05); started = true; if (!firstMs) firstMs = performance.now() - t0; }
+        if (!started) {
+          at = Math.max(at, ac.currentTime + 0.05); started = true;
+          if (!firstMs) { firstMs = performance.now() - t0; if (run.mark) run.mark(run.offset || 0); }
+        }
         for (const buf of pending) {
           const src = ac.createBufferSource();
           src.buffer = buf;
@@ -244,33 +277,117 @@
       return v.chain;
     }
 
+    // Barge-in: while it talks, "stop" / "quiet" (CUT) cuts it off -- or "quiet mode" /
+    // "talk mode" flips the mode. Only with the mic already open (a conversation opened it):
+    // asking for it here would pop iOS's prompt mid-sentence. Someone talking over the voice
+    // (well above what the mic hears of the voice itself) is clipped, from just before they
+    // started, and transcribed; only a stop word said on its own counts, and not when it's
+    // the voice's own words around where it's reading (the mic hears the speaker too).
+    function bargeIn(run, text) {
+      const st = v.stream, ac = v.ctx;
+      if (!st || !ac || ac.state !== "running" || !ac.createScriptProcessor ||
+          !st.getAudioTracks().some(t => t.readyState === "live") || (ui.busy && ui.busy())) return () => {};
+      const tracks = st.getAudioTracks();
+      tracks.forEach(t => { t.enabled = true; });
+      const src = ac.createMediaStreamSource(st), proc = ac.createScriptProcessor(2048, 1, 1), sink = ac.createGain();
+      sink.gain.value = 0;                                // (a processor only runs when it's wired out)
+      src.connect(proc); proc.connect(sink); sink.connect(ac.destination);
+      const rate = ac.sampleRate, blockMs = 2048 / rate * 1000, ringMax = Math.ceil(500 / blockMs);
+      let ring = [], clip = null, floor = 0, n = 0, loudMs = 0, quietMs = 0, busy = false, done = false, restUntil = 0;
+      proc.onaudioprocess = e => {
+        if (done || !run.since) return;                   // not making sound yet: nothing to learn
+        const x = new Float32Array(e.inputBuffer.getChannelData(0));
+        let sum = 0; for (const s of x) sum += s * s;
+        const rms = Math.sqrt(sum / x.length);
+        if (n < 12) { floor = (floor * n + rms) / (n + 1); n++; return; }     // ~0.5 s of it talking: what it hears of itself + the cab
+        const loud = rms > Math.max(0.03, floor * 3);
+        if (!loud && !clip) floor = floor * 0.97 + rms * 0.03;
+        if (clip) {
+          clip.push(x);
+          quietMs = loud ? 0 : quietMs + blockMs;
+          if (quietMs > 600 || clip.length * blockMs > 2500) { const c = clip; clip = null; heardOver(c); }
+          return;
+        }
+        ring.push(x); if (ring.length > ringMax) ring.shift();
+        loudMs = loud ? loudMs + blockMs : 0;
+        if (loudMs >= 200 && !busy && performance.now() > restUntil) { clip = ring; ring = []; quietMs = 0; }
+      };
+      async function heardOver(blocks) {
+        busy = true;
+        try {
+          const r = await post("/api/transcribe", wav(blocks, rate), "audio/wav");
+          const said = r.ok ? ((await r.json()).text || "") : "";
+          if (done || !clean(said)) return;
+          const { cut, mode, own } = bargeVerdict(said, text, run.where());
+          log("barge", { said, cut, own });
+          if (!cut) { restUntil = performance.now() + 1500; return; }
+          if (mode) post("/api/settings", { mode }).catch(() => {});
+          if (v.sayDone) v.sayDone();
+        } catch { restUntil = performance.now() + 3000; }
+        finally { busy = false; }
+      }
+      return () => {
+        done = true; proc.onaudioprocess = null;
+        try { src.disconnect(); proc.disconnect(); sink.disconnect(); } catch {}
+        tracks.forEach(t => { t.enabled = false; });      // muted again (listen() turns it back on)
+      };
+    }
+
+    // Float32 blocks -> a 16 kHz-ish 16-bit WAV (small enough for the truck's uplink)
+    function wav(blocks, rate) {
+      const step = Math.max(1, Math.round(rate / 16000)), out = rate / step;
+      const total = blocks.reduce((s, b) => s + Math.ceil(b.length / step), 0);
+      const buf = new DataView(new ArrayBuffer(44 + total * 2));
+      const str = (o, s) => { for (let i = 0; i < s.length; i++) buf.setUint8(o + i, s.charCodeAt(i)); };
+      str(0, "RIFF"); buf.setUint32(4, 36 + total * 2, true); str(8, "WAVEfmt ");
+      buf.setUint32(16, 16, true); buf.setUint16(20, 1, true); buf.setUint16(22, 1, true);
+      buf.setUint32(24, out, true); buf.setUint32(28, out * 2, true); buf.setUint16(32, 2, true);
+      buf.setUint16(34, 16, true); str(36, "data"); buf.setUint32(40, total * 2, true);
+      let o = 44;
+      for (const b of blocks) for (let i = 0; i < b.length; i += step, o += 2)
+        buf.setInt16(o, Math.max(-1, Math.min(1, b[i])) * 32767, true);
+      return new Blob([buf.buffer], { type: "audio/wav" });
+    }
+
     async function sayNow(text) {
-      const run = { cut: false };
+      // where: how far into `text` it's got (chars), for barge-in's "is that its own words?"
+      const run = { cut: false, at: 0, since: 0 };
+      run.mark = at => { run.at = at; run.since = performance.now(); };
+      run.where = () => run.since ? run.at + (performance.now() - run.since) / 1000 / 0.056 : 0;   // measured 0.051-0.060 s/char
       let stopPlay = () => {};
       v.sayDone = () => { run.cut = true; stopPlay(); if (run.stopStream) run.stopStream(); };   // a button press / stop cuts it short
-      // the stream takes ~1000 chars at most: longer ("more") goes as a few pieces back to back
-      // as-is when it fits: the server may have started this exact text already (its head start)
-      const pieces = text.length <= 900 ? [text] : [];
+      const unbarge = bargeIn(run, text);
+      try { await sayAll(text, run, f => { stopPlay = f; }); }
+      finally { unbarge(); v.sayDone = null; }
+    }
+
+    async function sayAll(text, run, setStop) {
+      // one stream, as-is: the server pieces it for west-4, and may have started this exact
+      // text already (its head start). Past 2000 chars ("more"): a few, back to back.
+      const pieces = text.length <= 2000 ? [text] : [];
       if (!pieces.length) for (const s of chunks(text)) {
-        if (pieces.length && (pieces[pieces.length - 1] + " " + s).length <= 900) pieces[pieces.length - 1] += " " + s;
-        else pieces.push(s.slice(0, 900));
+        if (pieces.length && (pieces[pieces.length - 1] + " " + s).length <= 1800) pieces[pieces.length - 1] += " " + s;
+        else pieces.push(s.slice(0, 1800));
       }
-      let streamed = false;
+      let streamed = false, offset = 0;
       for (const p of pieces) {
         if (run.cut) break;
+        run.offset = offset;
         if (!(await sayStream(p, run))) break;
-        streamed = true;
+        streamed = true; offset += p.length + 1;
       }
-      if (streamed || run.cut) { v.sayDone = null; return; }
+      if (streamed || run.cut) return;
+      const setPlay = setStop;
       const parts = chunks(text);
-      let next = audioFor(parts[0]);
+      let next = audioFor(parts[0]), offset2 = 0;
       for (let i = 0; i < parts.length && !run.cut; i++) {
         const url = await next;
         next = i + 1 < parts.length ? audioFor(parts[i + 1]) : null;
         if (run.cut) { if (url) URL.revokeObjectURL(url); break; }
+        run.mark(offset2); offset2 += parts[i].length + 1;
         if (!url) { await browserSay(parts[i]); continue; }
         await new Promise(res => {
-          stopPlay = () => { player.pause(); res(); };
+          setPlay(() => { player.pause(); res(); });
           player.onended = player.onerror = () => res();
           player.src = url;
           player.play().catch(() => res());
@@ -278,7 +395,6 @@
         URL.revokeObjectURL(url);
       }
       if (next) next.then(u => u && URL.revokeObjectURL(u));
-      v.sayDone = null;
     }
 
     function beep() {
@@ -394,6 +510,7 @@
         const r = await post("/api/answer", { session_id: it.session_id, ...how });
         if (!r.ok) return say(`Couldn't: ${(await r.json()).error || "it failed"}.`);
       } catch { return say("The laptop didn't answer."); }
+      if (how.choice !== "no") expectAnswer(it.session_id);
       return say(how.choice === "no" ? `Told ${who(it)} no.` : how.choice ? "Approved." : `Told ${who(it)}.`);
     }
 
@@ -438,6 +555,12 @@
           if (v.typed) { text = v.typed; v.typed = null; }   // a button instead of your voice
           if (!v.on || gone) return;
           if (!text) { if (blocked) await say("Didn't hear anything. Moving on."); return; }
+          const mode = modeCommand(text);
+          if (mode) {                                    // "quiet mode": the server's event hushes it
+            await say(mode === "talk" ? "Talk mode." : "Quiet mode. I'll only answer what you ask.");
+            post("/api/settings", { mode }).catch(() => {});
+            return;
+          }
           const c = command(text);
           if (c === "skip") return;
           if (c === "stop") { stop(true); await say("Voice off."); return; }
@@ -479,11 +602,26 @@
             const r = await post("/api/send", { session_id: it.session_id, text });
             const d = await r.json().catch(() => ({}));
             if (!r.ok) err = d.error || "it failed"; else to = d.to || to;   // voice may route it to the main session
+            if (r.ok) expectAnswer(d.session_id || it.session_id, text);
           } catch { err = "the laptop didn't answer"; }
           await say(err ? `Couldn't send that: ${err}.` : `Sent to ${to}.`);
           return;
         }
       }
+    }
+
+    // you asked a session something: its next reply is the answer (read even in Quiet)
+    // (called for live arrivals only, so anything after the ask is newer: no clock compare --
+    // the kiosk's and the laptop's clocks needn't agree). With `said`, it has to be the turn
+    // that started with those words, not the end of the one before.
+    function expectAnswer(sid, said) { v.awaiting = { sid: sid || null, said: clean(said || "").slice(0, 40), at: Date.now() }; }
+    function wantsAnswer(it) {
+      const a = v.awaiting;
+      if (!a || !it || it.kind === "you" || Date.now() - a.at > 1800000) return false;
+      if (a.sid ? a.sid !== it.session_id : it.quiet) return false;   // null: the main session (not quiet)
+      if (a.said && it.prompt && !clean(it.prompt).includes(a.said)) return false;
+      v.awaiting = null;
+      return true;
     }
 
     async function loop() {
@@ -551,8 +689,8 @@
         await converse(item, false);
         stop();
       },
-      incoming(item) {
-        if (!v.on || item.quiet) return;
+      incoming(item, asked) {                                    // asked: the answer you're waiting on
+        if (!v.on || (item.quiet && !asked)) return;
         if (v.waiting) v.waiting(item); else v.queue.push(item);
       },
       press(words) {
@@ -565,13 +703,19 @@
           v.sayDone();
         }
       },
-      // a tap: done talking (while listening), or talk to the last one (while waiting)
+      expectAnswer,
+      wantsAnswer,
+      // a tap: cut it off (while talking), done talking (while listening), or talk to the last
+      // one (while waiting)
       tap() {
         if (v.tapped) { ctx().resume(); v.tapped(); }
+        else if (v.sayDone) v.sayDone();
         else if (v.finish) v.finish();
         else if (v.waiting) v.waiting("talk");
       },
       stop,
     };
   };
+  window.ReadbackVoice.modeCommand = modeCommand;
+  window.ReadbackVoice.bargeVerdict = bargeVerdict;
 })();

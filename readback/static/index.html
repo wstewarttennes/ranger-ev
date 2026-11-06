@@ -48,6 +48,10 @@
          border: 0; border-radius: 16px; background: var(--blue); color: #08111f; }
   .big.alt { background: var(--card); color: var(--text); border: 1px solid var(--line); }
   .big.stop { background: var(--red); color: #1f0808; }
+  #mode { margin: 4px 0 10px; padding: 26px 8px; font-size: 24px; letter-spacing: -0.01em; }
+  #mode.talk { background: var(--green); color: #04130c; }
+  #mode.off { background: #3a1616; color: var(--red); }
+  #mode small { display: block; font-size: 14px; font-weight: 500; opacity: .8; margin-top: 4px; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
   .chip { font-size: 13px; padding: 4px 10px; border-radius: 12px; background: var(--card);
           border: 1px solid var(--line); color: var(--dim); }
@@ -89,6 +93,7 @@
 <body>
 <header><h1>Readback</h1><span class="dot" id="conn" title="connection"></span></header>
 
+<button class="big" id="mode"></button>
 <div class="label">When an agent answers (everywhere: phone + truck)</div>
 <div class="modes" id="modes">
   <button data-mode="off">Quiet</button><button data-mode="read">Read it</button><button data-mode="talk">Talk</button>
@@ -118,9 +123,9 @@
 <script>
 const $ = s => document.querySelector(s);
 const HINTS = {
-  off: "Quiet. Nothing talks until you hit Talk now (or the knob's Read back).",
+  off: "Quiet. Nothing talks on its own -- only the answer to something you asked. Tap it while it talks (or say stop) to cut it off.",
   read: "Each new answer gets read out loud.",
-  talk: "Goes through what's new one at a time and waits for your call: answer it, yes / no on permission prompts, or skip, repeat, more, stop.",
+  talk: "Reads each answer and waits for your call: answer it, yes / no on permission prompts, or skip, repeat, more. Tap or say stop to cut it off.",
 };
 let items = [], settings = { mode: "off", muted: [] };
 let speaking = null, unlocked = false;
@@ -173,6 +178,11 @@ function esc(s) { return (s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<":
 function render() {
   document.querySelectorAll("#modes button").forEach(b => b.classList.toggle("sel", b.dataset.mode === settings.mode));
   $("#hint").textContent = HINTS[settings.mode] || "";
+  const talking = settings.mode === "talk";
+  $("#mode").className = "big " + (talking ? "talk" : "off");
+  $("#mode").innerHTML = talking ? "🔊 Talking<small>tap for quiet · or say “quiet mode”</small>"
+                                 : settings.mode === "read" ? "🔈 Reading aloud<small>tap to talk</small>"
+                                 : "🔇 Quiet<small>tap to talk · only answers what you ask</small>";
   $("#local").checked = localTalk;
   const pick = $("#voicePick");
   if (!pick.options.length) pick.innerHTML = Object.entries(VOICE_NAMES).map(([k, n]) => `<option value="${k}">${esc(n)}</option>`).join("");
@@ -221,6 +231,11 @@ $("#talk").onclick = () => { stopReading(); voice.unlock(); voice.start(fresh().
 $("#read").onclick = () => speaking ? stopReading() : say(fresh().reverse());
 $("#voiceExit").onclick = e => { e.stopPropagation(); voice.stop(true); };
 $("#voice").onclick = () => voice.tap();
+// the big one: Talk <-> Quiet (saying "talk mode" / "quiet mode" does the same)
+$("#mode").onclick = () => {
+  voice.unlock();
+  api("api/settings", { mode: settings.mode === "talk" ? "off" : "talk" }).then(s => { settings = s; render(); });
+};
 $("#modes").onclick = e => {
   const mode = e.target.dataset.mode;
   if (mode) api("api/settings", { mode }).then(s => { settings = s; render(); });
@@ -246,8 +261,11 @@ $("#feed").onclick = e => {
 // ---- live updates ---------------------------------------------------------------------
 function arrived(it) {
   if (settings.muted.includes(it.project) || !localTalk) return;
-  // Quiet: nothing plays on its own -- not even into a conversation you started with Talk
-  if (settings.mode === "off") return;
+  // Quiet: nothing plays on its own -- just the answer to what you asked (then you can answer that)
+  if (settings.mode === "off") {
+    if (voice.wantsAnswer(it)) voice.on ? voice.incoming(it, true) : voice.start([it], { once: true });
+    return;
+  }
   if (voice.on) return voice.incoming(it);
   if (settings.mode === "talk") voice.start([it]);
   else if (settings.mode === "read") say([it]);
