@@ -11,6 +11,10 @@
 //                 "p <pos>"   set current position
 //                 "e <0-2>"   end-stop strength (higher than ~2 goes unstable and spins itself)
 //                 "b"         buzz (haptic click)
+//                 "?"         alignment status -> "foc ok|fail ..." (no "ok" ack)
+//                 "a [volts]" realign the motor now ("a 0.3" = too weak to turn it = a forced failure,
+//                             for testing the retry); answers "foc ..." then "ok ready"
+// knob -> host also: "foc ok|fail ..." after every alignment, "MOT: ..." (SimpleFOC's own notes)
 //                 "m" / "v" / "i" / "x"  screen content, see display.cpp (not acked)
 #include <Arduino.h>
 #include <SPI.h>
@@ -73,6 +77,23 @@ const float DIR = 1;  // user-facing rotation sign: flip to -1 if clockwise coun
 // so fold it back out: FRAME * shaft_angle is always DIR * raw encoder angle, same every boot.
 float FRAME = 1;
 
+// Motor alignment (initFOC). If the rotor can't move during its ~2s sweep (a hand on the knob,
+// the truck bumping it at startup), SimpleFOC gives up and disables the motor for good: position
+// still reads, but there's no torque = no clicks. So every alignment is checked (initFOC's return
+// + a short push that has to actually turn the knob the right way), reported, and retried.
+struct {
+  bool ok = false;
+  uint32_t tries = 0;        // alignments since boot
+  uint32_t failed_tries = 0; // in a row
+  float moved_deg = 0;       // how far the self-check push turned it (+ = the right way)
+  const char *why = "not yet";
+  uint32_t retry_at = 0;
+} foc;
+const float CHECK_VOLTS = 2.0f;
+const float CHECK_MIN_DEG = 1.0f;   // a good alignment turns it several degrees; see "foc" lines
+bool align(float align_volts = DEF_VOLTAGE_SENSOR_ALIGN);
+void reportFoc();
+
 // end stop spring (volts per radian past the end, per unit of "e") + damping (volts per rad/s)
 const float ENDSTOP_K = 20;
 const float ENDSTOP_C = 0.08;
@@ -116,6 +137,13 @@ void handleCommand(const String &cmd) {
     case 'n': cfg.num_positions = max(0, (int)v); break;
     case 'p': cfg.position = (int)v; break;
     case 'b': buzz(3); break;
+    case '?': reportFoc(); return;
+    case 'a':
+      align(cmd.length() > 2 ? clampv(v, 0.0f, 5.0f) : DEF_VOLTAGE_SENSOR_ALIGN);
+      updateDerivative();
+      last_reported = INT32_MIN;
+      Serial.println("ok ready");   // same as a boot: the host restores the screen + detents
+      return;
     default: Serial.printf("err unknown '%s'\n", cmd.c_str()); return;
   }
   if (cfg.num_positions > 0) cfg.position = clampv(cfg.position, 0, cfg.num_positions - 1);
@@ -147,6 +175,53 @@ void powerDown() {
   digitalWrite(PIN_POWER_HOLD, LOW);  // on battery: power is gone here
   delay(1000);
   sleepUntilHost();                   // still running = on USB power with no host
+}
+
+// spin the FOC loop at a fixed voltage for `ms` (the self-check push)
+static void push(float volts, uint32_t ms) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) { motor.move(volts); motor.loopFOC(); }
+}
+
+void reportFoc() {
+  Serial.printf("foc %s tries=%u why=%s moved=%.1f en=%d dir=%d zea=%.3f\n", foc.ok ? "ok" : "fail",
+                (unsigned)foc.tries, foc.why, foc.moved_deg, (int)motor.enabled,
+                motor.sensor_direction == Direction::CCW ? -1 : 1, motor.zero_electric_angle);
+}
+
+// One alignment attempt. `align_volts` < the default only for testing a failure.
+bool align(float align_volts) {
+  foc.tries++;
+  motor.sensor_direction = Direction::UNKNOWN;   // redo both: direction + electrical zero
+  motor.zero_electric_angle = NOT_SET;
+  motor.voltage_sensor_align = align_volts;
+  motor.enable();
+  int found = motor.initFOC();   // twitches for a sec, don't touch it
+  motor.voltage_sensor_align = DEF_VOLTAGE_SENSOR_ALIGN;
+  foc.moved_deg = 0;
+  if (!found) {
+    foc.ok = false;
+    foc.why = "no-movement";     // initFOC already disabled the motor
+  } else {
+    // self-check: push +CHECK_VOLTS, it must turn the shaft forward; then back to where it was
+    motor.loopFOC();
+    float a0 = motor.shaft_angle;
+    push(CHECK_VOLTS, 40);
+    float a1 = motor.shaft_angle;
+    push(-CHECK_VOLTS, 40);
+    push(0, 5);
+    foc.moved_deg = degrees(a1 - a0);
+    foc.ok = foc.moved_deg >= CHECK_MIN_DEG;
+    foc.why = foc.ok ? "-" : (foc.moved_deg <= -CHECK_MIN_DEG ? "backwards" : "weak");
+    if (!foc.ok) motor.disable();   // a bad zero angle pushes the wrong way: no torque beats that
+  }
+  FRAME = DIR * (motor.sensor_direction == Direction::CCW ? -1 : 1);
+  detent_center = FRAME * motor.shaft_angle;
+  foc.failed_tries = foc.ok ? 0 : foc.failed_tries + 1;
+  // back off while it keeps failing (each try blocks ~3s and twitches the knob): 3s, 10s, then 30s
+  foc.retry_at = millis() + (foc.failed_tries <= 2 ? 3000 : foc.failed_tries <= 4 ? 10000 : 30000);
+  reportFoc();
+  return foc.ok;
 }
 
 void setup() {
@@ -185,10 +260,9 @@ void setup() {
   motor.voltage_limit = 5;
   motor.LPF_velocity.Tf = 0.01;
   motor.velocity_limit = 40;
+  SimpleFOCDebug::enable(&Serial);   // "MOT: ..." lines: what the alignment saw
   motor.init();
-  motor.initFOC();  // aligns on boot — knob twitches for a sec, don't touch it
-  FRAME = DIR * (motor.sensor_direction == Direction::CCW ? -1 : 1);
-  detent_center = FRAME * motor.shaft_angle;
+  align();   // aligns on boot — knob twitches for a sec, don't touch it (loop() retries a failure)
   updateDerivative();
   Serial.printf("sensor_direction %d\n", motor.sensor_direction == Direction::CCW ? -1 : 1);
   Serial.println("ok ready");
@@ -200,6 +274,13 @@ void loop() {
     host_seen_at = millis();
   } else if (millis() - host_seen_at > HOST_GONE_MS) {
     powerDown();
+  }
+
+  // a failed alignment = no clicks: keep retrying (hands off by then, or the bump is over)
+  if (!foc.ok && (int32_t)(millis() - foc.retry_at) >= 0 && align()) {
+    updateDerivative();
+    last_reported = INT32_MIN;
+    Serial.println("ok ready");
   }
 
   // serial commands

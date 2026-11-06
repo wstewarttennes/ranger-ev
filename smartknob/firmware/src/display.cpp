@@ -5,7 +5,11 @@
 //   x <status>                     status line at the bottom ("x" alone clears it)
 //   r <0-3>                        rotate the screen 0/90/180/270° to match how the knob is mounted
 //   l <0-100>                      backlight brightness %
+//   c <px>                         visible radius: how much of the round panel the knob's housing
+//                                  shows. All text stays inside it (see layout.h). Default below.
+//   g                              ring test screen: rings every 5px from r=80, numbered, to find `c`
 #include "display.h"
+#include "layout.h"
 
 #include <Arduino_GFX_Library.h>
 #include <Wire.h>
@@ -50,6 +54,9 @@ static SemaphoreHandle_t mtx;
 static volatile bool dirty = true;
 static volatile uint8_t rotation = 0, applied_rotation = 0;
 static volatile bool touch_down = false;
+// the housing hides the panel's outer ring: "Recalibrate knob" reaching r=98 got cut (2026-11-06)
+static int16_t visible_r = 96;
+static const int16_t VISIBLE_R_MIN = 60, VISIBLE_R_MAX = 120;
 
 bool display_touch_down() { return touch_down; }
 
@@ -83,9 +90,14 @@ static std::vector<String> split(const String &s, char sep) {
 
 bool display_command(const String &line) {
   char c = line.length() ? line[0] : 0;
-  if (c != 'm' && c != 'v' && c != 'i' && c != 'x' && c != 'r' && c != 'l') return false;
+  if (c != 'm' && c != 'v' && c != 'i' && c != 'x' && c != 'r' && c != 'l' && c != 'c' && c != 'g') return false;
   if (line.length() > 1 && line[1] != ' ') return false;
   String rest = line.length() > 2 ? line.substring(2) : "";
+  if (c == 'c') {
+    visible_r = constrain(rest.toInt(), VISIBLE_R_MIN, VISIBLE_R_MAX);
+    dirty = true;
+    return true;
+  }
   if (c == 'l') {
     int pct = constrain(rest.toInt(), 0, 100);
     ledcWrite(BL_CHANNEL, map(pct, 0, 100, 0, 255));
@@ -101,7 +113,7 @@ bool display_command(const String &line) {
     screen.status = rest;
   } else {
     std::vector<String> parts = split(rest, '\t');
-    screen.kind = c;
+    screen.kind = c;   // 'g' (ring test) uses none of the rest
     screen.title = parts[0];
     screen.items.clear();
     if (c == 'm') {
@@ -125,82 +137,81 @@ void display_position(int32_t pos) {
 
 // ---- drawing ----
 
-static uint16_t textWidth(const String &s, const GFXfont *f) {
+static Box measure(const std::string &s, const GFXfont *f) {
   int16_t x1, y1;
   uint16_t w, h;
   gfx->setFont(f);
   gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
-  return w;
+  Box b;
+  b.x1 = x1, b.y1 = y1, b.w = w, b.h = h;
+  return b;
 }
 
-// biggest font that fits `max_w`; falls back to the smallest and lets it clip
-static const GFXfont *fit(const String &s, uint16_t max_w, std::initializer_list<const GFXfont *> fonts) {
-  const GFXfont *last = nullptr;
-  for (const GFXfont *f : fonts) {
-    last = f;
-    if (textWidth(s, f) <= max_w) return f;
-  }
-  return last;
-}
-
-static void centered(const String &s, int16_t baseline, const GFXfont *f, uint16_t color) {
-  int16_t x1, y1;
-  uint16_t w, h;
-  gfx->setFont(f);
-  gfx->getTextBounds(s.c_str(), 0, 0, &x1, &y1, &w, &h);
+static void print(const Placed &p, uint16_t color) {
+  gfx->setFont(p.font);
   gfx->setTextColor(color);
-  gfx->setCursor(120 - (int16_t)w / 2 - x1, baseline);
-  gfx->print(s);
+  gfx->setCursor(p.x, p.baseline);
+  gfx->print(p.text.c_str());
 }
 
 // Agent status rides in front of a menu item: \x02 + d (done: green dot), b (blocked, waiting
-// on you: red dot), w (working: spinner).
+// on you: red dot), w (working: spinner). It's drawn in the `lead` px the layout left for it.
 static char markOf(const String &s) { return (s.length() > 1 && s[0] == '\x02') ? s[1] : 0; }
-static String labelOf(const String &s) { return markOf(s) ? s.substring(2) : s; }
+static std::string labelOf(const String &s) { return (markOf(s) ? s.substring(2) : s).c_str(); }
+static const int16_t LEAD_SMALL = 15, LEAD_BIG = 20;   // mark diameter + gap
 
-static void markedItem(const String &item, int16_t baseline, uint16_t max_w,
-                       std::initializer_list<const GFXfont *> fonts, uint16_t color) {
-  char m = markOf(item);
-  String t = labelOf(item);
-  const GFXfont *f = fit(t, m ? max_w - 20 : max_w, fonts);
-  int16_t x1, y1;
-  uint16_t w, h;
-  gfx->setFont(f);
-  gfx->getTextBounds(t.c_str(), 0, 0, &x1, &y1, &w, &h);
-  int16_t r = m ? max(4, (int)h / 4) : 0, gap = m ? 7 : 0;
-  int16_t x = 120 - ((int16_t)w + 2 * r + gap) / 2;
-  if (m) {
-    int16_t cx = x + r, cy = baseline + y1 + (int16_t)h / 2;
-    if (m == 'd') gfx->fillCircle(cx, cy, r, C_DONE);
-    else if (m == 'b') gfx->fillCircle(cx, cy, r, C_BLOCKED);
-    else if (m == 'w') {
-      float a = (millis() / 3) % 360;
-      gfx->fillArc(cx, cy, r + 1, r - 2, a, a + 260, C_ACCENT);
-      animating = true;
-    }
+static void drawMark(char m, const Placed &p, int16_t lead) {
+  if (!m) return;
+  int16_t r = (lead - 7) / 2, cx = p.ink_left + r, cy = (p.top + p.bottom) / 2;
+  if (m == 'd') gfx->fillCircle(cx, cy, r, C_DONE);
+  else if (m == 'b') gfx->fillCircle(cx, cy, r, C_BLOCKED);
+  else if (m == 'w') {
+    float a = (millis() / 3) % 360;
+    gfx->fillArc(cx, cy, r + 1, r - 2, a, a + 260, C_ACCENT);
+    animating = true;
   }
-  gfx->setTextColor(color);
-  gfx->setCursor(x + 2 * r + gap - x1, baseline);
-  gfx->print(t);
+}
+
+static void drawStatus(const Screen &s, int16_t below) {
+  Placed p;
+  if (s.status.length() && placeLine(s.status.c_str(), &FreeSans9pt7b, max<int16_t>(below, 196), visible_r - 2, 0, measure, p))
+    print(p, C_STATUS);
 }
 
 static void drawMenu(const Screen &s, int32_t pos) {
-  centered(s.title, 50, &FreeSans9pt7b, C_MUTED);
   int32_t n = s.items.size();
+  bool arc = n > 1;
+  // the "where you are" arc rides just inside the visible edge; text keeps clear of it
+  int16_t r = visible_r - (arc ? 9 : 2);
   if (n == 0) {
-    centered("nothing here", 128, &FreeSansBold12pt7b, C_MUTED);
+    Placed p;
+    if (placeLine(s.title.c_str(), &FreeSans9pt7b, 90, r, 0, measure, p)) print(p, C_MUTED);
+    if (placeLine("nothing here", &FreeSansBold12pt7b, 128, r, 0, measure, p)) print(p, C_MUTED);
+    drawStatus(s, 0);
     return;
   }
   pos = constrain(pos, 0, n - 1);
-  if (pos > 0) markedItem(s.items[pos - 1], 92, 170, {&FreeSans9pt7b}, C_DIM);
-  markedItem(s.items[pos], 134, 200, {&FreeSansBold18pt7b, &FreeSansBold12pt7b, &FreeSans9pt7b}, C_TEXT);
-  if (pos < n - 1) markedItem(s.items[pos + 1], 176, 170, {&FreeSans9pt7b}, C_DIM);
-  // where you are in the list: a short arc on the right edge with a marker
-  if (n > 1) {
+  const String *prev = pos > 0 ? &s.items[pos - 1] : nullptr, *next = pos < n - 1 ? &s.items[pos + 1] : nullptr;
+  std::string prev_t = prev ? labelOf(*prev) : "", next_t = next ? labelOf(*next) : "";
+  char pm = prev ? markOf(*prev) : 0, sm = markOf(s.items[pos]), nm = next ? markOf(*next) : 0;
+  static const MenuFonts fonts{{&FreeSansBold24pt7b, &FreeSansBold18pt7b, &FreeSansBold12pt7b, &FreeSans9pt7b},
+                               &FreeSans9pt7b};
+  MenuLayout L = layoutMenu(s.title.c_str(), prev ? &prev_t : nullptr, labelOf(s.items[pos]),
+                            next ? &next_t : nullptr, s.status.c_str(), r, fonts, pm ? LEAD_SMALL : 0,
+                            sm ? LEAD_BIG : 0, nm ? LEAD_SMALL : 0, measure);
+  if (L.has_title) print(L.title, C_MUTED);
+  if (L.has_prev) { drawMark(pm, L.prev, LEAD_SMALL); print(L.prev, C_DIM); }
+  for (size_t k = 0; k < L.selected.size(); k++) {
+    if (k == 0) drawMark(sm, L.selected[0], LEAD_BIG);
+    print(L.selected[k], C_TEXT);
+  }
+  if (L.has_next) { drawMark(nm, L.next, LEAD_SMALL); print(L.next, C_DIM); }
+  if (L.has_status) print(L.status, C_STATUS);
+  if (arc) {
     const float span = 40, a0 = -span;
-    gfx->fillArc(120, 120, 112, 116, a0, span, C_DIM);
+    gfx->fillArc(120, 120, visible_r - 5, visible_r - 3, a0, span, C_DIM);
     float a = a0 + 2 * span * pos / (n - 1);
-    gfx->fillArc(120, 120, 109, 119, a - 4, a + 4, C_ACCENT);
+    gfx->fillArc(120, 120, visible_r - 7, visible_r - 1, a - 4, a + 4, C_ACCENT);
   }
 }
 
@@ -208,32 +219,40 @@ static void drawSlider(const Screen &s, int32_t pos) {
   int32_t value = constrain(s.min + pos, s.min, s.max);
   float frac = s.max > s.min ? float(value - s.min) / float(s.max - s.min) : 0;
   const float start = 135, sweep = 270;  // gap at the bottom
-  gfx->fillArc(120, 120, 104, 116, start, start + sweep, C_DIM);
-  if (frac > 0) gfx->fillArc(120, 120, 104, 116, start, start + sweep * frac, C_ACCENT);
-  centered(s.title, 84, &FreeSans9pt7b, C_MUTED);
-  centered(String(value), 146, &FreeSansBold24pt7b, C_TEXT);
+  int16_t outer = visible_r - 1, inner = visible_r - 11;
+  gfx->fillArc(120, 120, outer, inner, start, start + sweep, C_DIM);
+  if (frac > 0) gfx->fillArc(120, 120, outer, inner, start, start + sweep * frac, C_ACCENT);
+  Placed p;
+  if (placeLine(s.title.c_str(), &FreeSans9pt7b, 88, inner - 4, 0, measure, p)) print(p, C_MUTED);
+  std::vector<Placed> v = layoutBlock(String(value).c_str(), 128, inner - 4,
+                                      {&FreeSansBold24pt7b, &FreeSansBold18pt7b}, 1, 0, measure);
+  for (const Placed &l : v) print(l, C_TEXT);
+  drawStatus(s, 0);
 }
 
 static void drawInfo(const Screen &s) {
-  centered(s.title, 70, &FreeSans9pt7b, C_MUTED);
-  // word-wrap into lines that fit the circle
-  std::vector<String> lines;
-  String line;
-  for (const String &word : split(s.info, ' ')) {
-    String tryLine = line.length() ? line + " " + word : word;
-    if (line.length() && textWidth(tryLine, &FreeSansBold12pt7b) > 190) {
-      lines.push_back(line);
-      line = word;
-    } else {
-      line = tryLine;
-    }
+  int16_t r = visible_r - 2;
+  std::vector<Placed> lines = layoutBlock(s.info.c_str(), 128, r, {&FreeSansBold12pt7b, &FreeSans9pt7b}, 4, 0, measure);
+  int16_t top = lines.empty() ? 128 : lines.front().top, bottom = lines.empty() ? 128 : lines.back().bottom;
+  Placed p;
+  if (placeLine(s.title.c_str(), &FreeSans9pt7b, min<int16_t>(top - 12, 72), r, 0, measure, p)) print(p, C_MUTED);
+  for (const Placed &l : lines) print(l, C_TEXT);
+  drawStatus(s, bottom + 22);
+}
+
+// rings every 5px from r=80 to the panel edge; the numbered ones are 80/90/100/110. The last
+// ring you can see all the way round = the `c` to send.
+static void drawRings() {
+  for (int16_t r = 80; r <= 120; r += 5) gfx->drawCircle(120, 120, r - 1, r % 10 ? C_DIM : C_ACCENT);
+  gfx->setFont(&FreeSans9pt7b);
+  gfx->setTextColor(C_TEXT);
+  for (int16_t r = 80; r <= 110; r += 10) {
+    gfx->setCursor(120 - 9, 120 - r + 14);
+    gfx->print(r);
   }
-  if (line.length()) lines.push_back(line);
-  int16_t y = 128 - (int16_t(lines.size()) - 1) * 14;
-  for (const String &l : lines) {
-    centered(l, y, &FreeSansBold12pt7b, C_TEXT);
-    y += 28;
-  }
+  gfx->setCursor(120 - 40, 125);
+  gfx->print("now c=");
+  gfx->print(visible_r);
 }
 
 static void draw(const Screen &s, int32_t pos) {
@@ -244,11 +263,11 @@ static void draw(const Screen &s, int32_t pos) {
   gfx->fillScreen(0);
   animating = false;   // set again by a spinner if one gets drawn
   switch (s.kind) {
-    case 'm': drawMenu(s, pos); break;
+    case 'm': drawMenu(s, pos); break;   // draws its own status line (it may take the next item's row)
     case 'v': drawSlider(s, pos); break;
+    case 'g': drawRings(); break;
     default: drawInfo(s); break;
   }
-  if (s.status.length()) centered(s.status, 208, fit(s.status, 150, {&FreeSans9pt7b}), C_STATUS);
   gfx->flush();
 }
 
