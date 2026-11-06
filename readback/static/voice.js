@@ -2,7 +2,8 @@
  * (ranger-dashboard knob.js loads it from the readback server).
  *
  * It goes through what's new one at a time: reads it (Kokoro voice from the server, the
- * browser's own voice if that's down), beeps, and waits for your call. What you say goes to
+ * browser's own voice if that's down). It never listens on its own: a tap (or the knob) opens
+ * the mic, with a beep, to answer the last one. What you say goes to
  * that agent (Claude session, via herdr on the laptop). A permission prompt takes yes / no /
  * always. Say "skip" / "repeat" / "more" / "stop" instead of an answer. Tap the screen when
  * you're done talking to send right away.
@@ -568,6 +569,7 @@
         ui.state(`${who(it)} says`, it.summary, "reading");
         await say(spoken(it));
         heard(it);
+        return;            // no listening (or beep) after a reply: the mic opens only when he asks (tap/knob)
       }
       const blocked = it.kind === "blocked";
       // answered on the laptop while we're on it: drop it
