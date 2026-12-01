@@ -18,7 +18,8 @@ Clients (the phone web app in static/, the truck dashboard, an iOS Shortcut) rea
                                   Dictate Text step) -> {"spoken": "Sent to goblin."}
   POST /api/transcribe            audio (audio/mp4 from iOS, audio/webm) -> {"text"}, via the
                                   whisper server on west-4 (ranger-dashboard/stt-server)
-  POST /api/send    {"session_id", "text"}   types it into that Claude session + Enter (herdr)
+  POST /api/send    {"session_id", "text"}   types it into that Claude session + Enter (goblin tmux for the
+                                           main session, herdr otherwise/as fallback); replies {target, fallback_reason}
   POST /api/answer  {"session_id", "choice": "yes"|"always"|"no"}   answers a permission prompt
   GET  /api/tts?text=...          that text in a natural voice (Kokoro, local), audio/wav
   POST /api/log     {...}         the phone/kiosk reporting what the voice loop did (for debugging)
@@ -44,6 +45,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
+
+import voice_send
 
 HOST = os.environ.get("READBACK_HOST", "127.0.0.1")
 PORT = int(os.environ.get("READBACK_PORT", "8095"))
@@ -85,7 +88,12 @@ items: list[dict] = []
 MODES = ("off", "read", "talk")
 # others: also voice the other sessions' replies (off: only MAIN talks, the rest report to it)
 settings = {"mode": "off", "muted": [], "voice": "af_heart", "speed": 1.05, "others": False}
-MAIN = os.environ.get("READBACK_MAIN", "truck-assistant")   # the session voice talks with
+# the sessions voice talks with (comma list; the newest running one is "the" main session)
+MAINS = [n.strip() for n in os.environ.get("READBACK_MAIN", "truck-assistant,mayor").split(",") if n.strip()]
+
+
+def is_main(name: str) -> bool:
+    return bool(name) and name in MAINS
 TRACKER = DATA / "tracker.md"     # MAIN's running "now working on" list, shown on the Voice tab
 last_read: dict | None = None   # the newest item /api/next handed out: what /api/reply answers
 listeners: list[queue.Queue] = []
@@ -330,20 +338,20 @@ def handle_hook(h: dict):
             return
         kind = "done"
         name = session_name(h.get("session_id", ""))
-        summary = summarize(prompt, reply, quick=name == MAIN)
+        summary = summarize(prompt, reply, quick=is_main(name))
     else:
         return
     if event != "Stop":
         name = session_name(h.get("session_id", ""))
     # not the main session (and others are off): on the feed, already heard, never voiced
-    quiet = not settings.get("others") and name != MAIN
+    quiet = not settings.get("others") and not is_main(name)
     item = {
         "id": uuid.uuid4().hex[:12], "ts": time.time(), "kind": kind, "quiet": quiet,
         "project": project, "cwd": cwd, "session_id": h.get("session_id", ""),
         "who": who_for(h.get("session_id", ""), project, name),
         "prompt": prompt[:2000], "summary": summary, "text": reply[-20000:], "heard": quiet,
         # the main session's whole reply is what's read (like reading the chat); others: the gist
-        **({"say": speakable(reply)} if kind == "done" and name == MAIN else {}),
+        **({"say": speakable(reply)} if kind == "done" and is_main(name) else {}),
         "options": options if kind == "blocked" else [],
     }
     with lock:
@@ -365,7 +373,7 @@ def handle_hook(h: dict):
             Speech.release_held()               # an older reply nobody joined: this one now
             Speech.get(spoken(item), settings["voice"])
     broadcast({"type": "item", "item": item})
-    if kind == "done" and name == MAIN and summary == opening(reply) and summary != plain(reply):
+    if kind == "done" and is_main(name) and summary == opening(reply) and summary != plain(reply):
         # the card's gist, made after the voice has started (the summarizer takes ~4 s):
         # the opening alone can miss where a long reply ends up
         threading.Thread(target=better_summary, args=(item, prompt, reply), daemon=True).start()
@@ -426,14 +434,14 @@ def session_name(session_id: str) -> str:
 
 
 def main_session() -> str:
-    """Session id of MAIN (the newest one by that name), "" if it isn't running."""
+    """Session id of the main session (the newest one named in MAINS), "" if it isn't running."""
     best, at = "", -1
     for f in SESSIONS.glob("*.json"):
         try:
             d = json.loads(f.read_text())
         except Exception:
             continue
-        if d.get("name") == MAIN and d.get("updatedAt", 0) > at:
+        if is_main(d.get("name") or "") and d.get("updatedAt", 0) > at:
             best, at = d.get("sessionId", ""), d.get("updatedAt", 0)
     return best
 
@@ -441,7 +449,7 @@ def main_session() -> str:
 def voice_target(session_id: str, who: str, text: str) -> tuple[str, str]:
     """Where a spoken reply goes. Voice talks only with MAIN (unless "others" is on): a
     reply aimed at another session goes to MAIN instead, saying which one it was about."""
-    if settings.get("others") or session_name(session_id) == MAIN:
+    if settings.get("others") or is_main(session_name(session_id)):
         return session_id, text
     main = main_session()
     if not main:
@@ -859,12 +867,21 @@ def pane_for_session(session_id: str) -> str | None:
     return p["pane_id"] if p else None
 
 
-def send_to_session(session_id: str, text: str):
-    pane = pane_for_session(session_id)
-    if pane is None:
-        raise LookupError("that session isn't open anymore")
-    herdr("pane", "send-text", pane, text)
-    herdr("pane", "send-keys", pane, "enter")
+def send_to_session(session_id: str, text: str) -> dict:
+    """Type text into a session + Enter. A main session (the mayor) is reached through its goblin
+    tmux session first, herdr as the fallback (voice_send); every other session is herdr only.
+    Returns {"target", "fallback_reason", ...}."""
+    def via_herdr(t: str):
+        pane = pane_for_session(session_id)
+        if pane is None:
+            raise LookupError("that session isn't open anymore")
+        herdr("pane", "send-text", pane, t)
+        herdr("pane", "send-keys", pane, "enter")
+
+    if is_main(session_name(session_id)):
+        return voice_send.deliver(text, via_herdr)
+    via_herdr(text)
+    return {"target": "herdr", "fallback_reason": "none", "ms": 0}
 
 
 # "talk mode" / "quiet mode", said instead of an answer: flips the mode, never reaches an agent.
@@ -1105,12 +1122,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"spoken": f"Told {it['project']} {choice or 'that'}."})
             target, text = voice_target(it["session_id"], it.get("who") or it["project"], text)
             try:
-                send_to_session(target, text)
+                sent = send_to_session(target, text)
+            except ValueError:
+                return self.send(200, {"spoken": "Didn't catch anything, nothing sent."})
             except Exception as e:
                 return self.send(200, {"spoken": f"Couldn't send that to {it['project']}: {e}."})
             add_you(target, text)
             log.info("reply to %s: %s", it["project"], text)
-            return self.send(200, {"spoken": f"Sent to {it['project']}."})
+            return self.send(200, {"spoken": f"Sent to {it['project']}.", "target": sent["target"],
+                                   "fallback_reason": sent["fallback_reason"]})
         if url.path == "/api/log":
             log.info("client: %s", json.dumps(self.body())[:500])
             return self.send(200, {"ok": True})
@@ -1141,7 +1161,9 @@ class Handler(BaseHTTPRequestHandler):
             target, text = voice_target(b["session_id"], who, text)
             b["session_id"] = target
             try:
-                send_to_session(target, text)
+                sent = send_to_session(target, text)
+            except ValueError:
+                return self.send(400, {"error": "nothing to send"})
             except LookupError as e:
                 return self.send(404, {"error": str(e)})
             except Exception as e:
@@ -1149,7 +1171,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(502, {"error": str(e)})
             log.info("sent to %s: %s", b["session_id"][:8], text)
             add_you(b["session_id"], text)
-            return self.send(200, {"ok": True, "to": who_for(target, "agent"), "session_id": target})
+            return self.send(200, {"ok": True, "to": who_for(target, "agent"), "session_id": target,
+                                   "target": sent["target"], "fallback_reason": sent["fallback_reason"]})
         if url.path == "/api/explain":       # {id}: that item again, plainer ("what do you need?")
             it_id = self.body().get("id", "")
             with lock:
@@ -1261,7 +1284,7 @@ def quiet_old_items():
             sid = it["session_id"]
             if sid not in names:
                 names[sid] = session_name(sid)
-            it["quiet"] = names[sid] != MAIN
+            it["quiet"] = not is_main(names[sid])
             if it["quiet"]:
                 it["heard"] = True
         save()

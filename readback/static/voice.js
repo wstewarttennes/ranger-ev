@@ -46,6 +46,13 @@
 
   // "talk mode" / "quiet mode" said instead of an answer (server.py mode_command has the same)
   const MODE_WORDS = /^(?:(?:switch|go|change|turn) (?:to |on |into )?)?(?:(talk|talking|conversation)|(quiet|silent)) mode$|^go (quiet)$|^(?:be )?(quiet) (?:now|please)$/;
+  // "sent via goblin", or "sent via herdr (fallback: no_session)" when goblin couldn't be reached
+  function sentVia(d) {
+    if (!d || !d.target) return "";
+    const why = d.fallback_reason && d.fallback_reason !== "none" ? ` (fallback: ${d.fallback_reason})` : "";
+    return `sent via ${d.target}${why}`;
+  }
+
   function modeCommand(text) {
     const t = clean(text).replace(/^(ok|okay|hey|please) /, "");
     const m = t.split(" ").length <= 5 && t.match(MODE_WORDS);
@@ -650,13 +657,15 @@
             return;
           }
           ui.state(`Sending → ${who(it)}`, `“${text}”`, "sending");
-          let err = "", to = who(it);
+          let err = "", to = who(it), via = "";
           try {
+            // only the text goes up: the server picks the target (goblin tmux, or herdr as the fallback)
             const r = await post("/api/send", { session_id: it.session_id, text });
             const d = await r.json().catch(() => ({}));
             if (!r.ok) err = d.error || "it failed"; else to = d.to || to;   // voice may route it to the main session
-            if (r.ok) expectAnswer(d.session_id || it.session_id, text);
+            if (r.ok) { expectAnswer(d.session_id || it.session_id, text); via = sentVia(d); }
           } catch { err = "the laptop didn't answer"; }
+          if (via) ui.state(`Sent → ${to}`, via, "sending");
           await say(err ? `Couldn't send that: ${err}.` : `Sent to ${to}.`);
           return;
         }
@@ -770,5 +779,6 @@
     };
   };
   window.ReadbackVoice.modeCommand = modeCommand;
+  window.ReadbackVoice.sentVia = sentVia;
   window.ReadbackVoice.bargeVerdict = bargeVerdict;
 })();
