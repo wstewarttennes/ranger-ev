@@ -1,5 +1,6 @@
 """voice_send: target selection, transcript cleaning and the goblin tmux command (fake runner only)."""
 import logging
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -137,8 +138,8 @@ def test_command_shape_exact_target_l_and_separate_enter():
     vs.deliver("hi", Herdr(), CFG, runner=r)
     remote = r.calls[0][0][-1]
     assert "has-session -t =goblin-pin-mayor" in remote
-    assert "send-keys -t =goblin-pin-mayor -l -- hi" in remote
-    assert remote.rstrip().endswith("send-keys -t =goblin-pin-mayor Enter")
+    assert "send-keys -t =goblin-pin-mayor: -l -- hi" in remote
+    assert remote.rstrip().endswith("send-keys -t =goblin-pin-mayor: Enter")
     assert "&&" in shlex.split(remote)
     assert r.calls[0][1]["timeout"] == 5
 
@@ -148,3 +149,18 @@ def test_local_host_runs_tmux_directly():
     vs.deliver("hi", Herdr(), vs.Config("", "goblin-pin-mayor", "auto"), runner=r)
     argv = r.calls[0][0]
     assert argv[0] != "ssh" and argv[:2] == ["sh", "-c"]
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs a real tmux")
+def test_real_tmux_accepts_the_send_command(tmp_path):
+    """The fake runner can't tell whether tmux resolves the target; a real one can."""
+    sock, name = str(tmp_path / "sock"), "goblin-pin-mayor"
+    real = lambda argv, **kw: subprocess.run(  # noqa: E731
+        ["sh", "-c", argv[2].replace("tmux ", f"tmux -S {sock} ")], capture_output=True, text=True, timeout=5)
+    subprocess.run(["tmux", "-S", sock, "new-session", "-d", "-s", name, "cat"], check=True)
+    try:
+        cfg = vs.Config(host="", session=name, mode="goblin")
+        out = vs.deliver("hello there", Herdr(), cfg, runner=real)
+        assert out["target"] == "goblin", out
+    finally:
+        subprocess.run(["tmux", "-S", sock, "kill-server"], capture_output=True)

@@ -65,9 +65,11 @@ def goblin_command(session: str, text: str) -> str:
     """The shell line tmux runs. Text is shlex-quoted, so it is only ever an argument."""
     q = shlex.quote
     target = shlex.quote("=" + session)
+    # send-keys wants a pane: a bare "=name" is "can't find pane" on tmux 3.2; "=name:" resolves.
+    pane = shlex.quote("=" + session + ":")
     return (f"tmux has-session -t {target} && "
-            f"tmux send-keys -t {target} -l -- {q(text)} && "
-            f"tmux send-keys -t {target} Enter")
+            f"tmux send-keys -t {pane} -l -- {q(text)} && "
+            f"tmux send-keys -t {pane} Enter")
 
 
 def goblin_send(text: str, cfg: Config, runner=subprocess.run) -> None:
