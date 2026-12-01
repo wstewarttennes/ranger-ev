@@ -69,10 +69,22 @@ AirPods / CarPlay), the Action Button, or Back Tap. Works with the phone locked.
 | `GET /api/next?format=text` | unheard items as one paragraph, marks them heard (`mark=0` to peek) |
 | `POST /api/reply` | `{"text"}`: answer the last one `/api/next` read → `{"spoken"}` |
 | `POST /api/transcribe` | audio (mp4 / webm) → `{"text"}` |
-| `POST /api/send` | `{"session_id", "text"}`: type into that session + Enter |
+| `POST /api/send` | `{"session_id", "text"}`: type into that session + Enter. A main session (`READBACK_MAIN`, default `truck-assistant,mayor`) goes to the goblin tmux session first, herdr as fallback → `{"target", "fallback_reason"}` |
 | `POST /api/heard` | `{"ids": [...]}` |
 | `GET/POST /api/settings` | `{"mode": "off"\|"read"\|"talk", "muted": [project]}` |
 
 Caveats: the laptop has to be awake. The phone web app only talks and listens while it's
 open on screen (it keeps the screen on); for a locked phone use the Shortcut. In the truck,
 a Bluetooth headset flips to its call profile while the mic is open.
+
+## Voice target (goblin vs herdr)
+
+| Env | Default | |
+|---|---|---|
+| `READBACK_MAIN` | `truck-assistant,mayor` | session names voice talks with and speaks |
+| `READBACK_VOICE_TARGET` | `auto` | `goblin` / `herdr` / `auto` (goblin, herdr on failure) |
+| `READBACK_GOBLIN_HOST` | `READBACK_HERDR_HOST` | tmux host (empty/localhost = local) |
+| `READBACK_GOBLIN_SESSION` | `goblin-pin-mayor` | exact tmux session |
+
+Each send logs `voice_send target=… fallback_reason=… ms=…`. Tests: `python -m pytest readback/tests scripts -q` (needs pytest; node optional).
+See `manuals/off-laptop.md` for the truck checklist.

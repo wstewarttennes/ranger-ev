@@ -9,9 +9,9 @@ Truck-facing (these break when the lid closes / laptop leaves the network):
 
 | thing | where it's wired | notes |
 |---|---|---|
-| readback server :8095 | launchd `dev.ranger.readback`, `tailscale serve` → https://westons-macbook-pro-1.tail125d.ts.net | Pi `config.yaml:132` + west-4 `config.west4.yaml:62` point `readback_url` here. Server shells out to local `herdr`, `claude -p` (haiku summaries), reads `~/.claude/sessions`. STT/TTS already on west-4. |
+| readback server :8095 | launchd `dev.ranger.readback`, `tailscale serve` → https://westons-macbook-pro-1.tail125d.ts.net | Pi `config.yaml:132` + west-4 `config.west4.yaml:62` point `readback_url` here. Server shells out to local `herdr` (and, for the mayor, to tmux; see "Voice to the goblin mayor"), `claude -p` (haiku summaries), reads `~/.claude/sessions`. STT/TTS already on west-4. |
 | Claude hooks | laptop `~/.claude/settings.json`: Stop/Notification → `readback/hook.sh`, SessionStart → `herdr-agent-state.sh` | readback only hears sessions on the box the hooks run on |
-| herdr | 52 workspaces / 168 panes, incl. `assistant` (truck-assistant, readback's MAIN) and `ranger` | Pi `config.yaml:129` `herdr_host: wstewarttennes@100.93.216.123`; west-4 dashboard `config.west4.yaml:59` same (via `~/.ssh/ranger_herdr`, `from=` west-4 only) |
+| herdr (fallback for the mayor) | 52 workspaces / 168 panes, incl. `assistant` (truck-assistant, readback's MAIN) and `ranger` | Pi `config.yaml:129` `herdr_host: wstewarttennes@100.93.216.123`; west-4 dashboard `config.west4.yaml:59` same (via `~/.ssh/ranger_herdr`, `from=` west-4 only) |
 
 Not truck-facing but also laptop-only:
 
@@ -104,3 +104,46 @@ Scripted herdr-over-ssh attach couldn't be measured -- the client never echoed i
 Pi -> west-4 FIXED 2026-10-31: rc=255 was "Host key verification failed" -- Pi's known_hosts had west-4 by name only. Added the ED25519 key under 100.108.41.10 (fingerprint fSGQGM7... matched the existing west-4 entry + the laptop's scan; backup ~/.ssh/known_hosts.bak-20261031). Works from the Pi and inside the dashboard container. Timing on truck LTE: Pi->west-4 ssh+herdr ~2.2s (tailscale ping 474ms, direct -- LTE was bad) vs Pi->laptop ~0.2s (same hotspot). Re-time at home.
 
 Still to do: re-run at home wifi; readback-on-west-4 (blocked on claude login); Pi -> west-4 (blocked on key).
+
+## Voice to the goblin mayor (GOB-593)
+
+The mayor now runs in the goblin TUI as tmux session `goblin-pin-mayor`. Voice text for a MAIN
+session (`READBACK_MAIN`, comma list, default `truck-assistant,mayor`) is typed into that session first;
+herdr is the fallback. Every other session is still herdr only. The browser POSTs only
+`{session_id, text}`; `readback/server.py` + `readback/voice_send.py` pick the target.
+
+| Setting (env on the readback service) | Default | |
+|---|---|---|
+| `READBACK_VOICE_TARGET` | `auto` | `goblin`: goblin only, a failure is an error. `herdr`: herdr only, goblin is never touched. `auto`: goblin, then herdr if goblin fails (ssh error, no session, non-zero exit, 5 s timeout). Never both: after a goblin success herdr is not called. |
+| `READBACK_GOBLIN_HOST` | `READBACK_HERDR_HOST` | where tmux runs. Empty/`localhost` runs tmux directly (readback is a laptop service); otherwise one `ssh` |
+| `READBACK_GOBLIN_SESSION` | `goblin-pin-mayor` | matched exactly (`=name`), so no other tmux session can be hit |
+
+West-4 / Pi config: those files (`config.yaml`, `config.west4.yaml`) are not in this repo. Add
+`goblin_host: <same as herdr_host>` and `voice_target: auto` to each; on the Pi run
+`bash scripts/switch-to-goblin.sh` (`--dry-run` first if you like; it backs up `config.yaml.bak`,
+leaves `herdr_host` alone, restarts readback and only runs `tmux has-session`, never typing).
+Set `RESTART_CMD` if the service isn't `ranger-readback`.
+
+Text is cleaned before any send: control characters out, newlines to spaces, trimmed, empty is
+rejected, over 2000 characters truncated (logged). A leading `/` is kept. It is typed with
+`tmux send-keys -l` and submitted with a separate `Enter`; quotes and `$()` are data, not shell.
+No idle detection: Claude Code queues input typed mid-turn.
+
+Replies: unchanged. `hook.sh` still forwards every session's Stop/Notification to the server, which
+speaks only MAIN sessions (others stay on the feed, quiet). The mayor must be named `mayor` or
+`truck-assistant` (`/rename`), else its replies stay quiet. Blocked-prompt answering by voice still
+needs a herdr pane.
+
+Every send logs one line: `voice_send target=goblin|herdr fallback_reason=<none|ssh_error|no_session|nonzero_exit:N|timeout> ms=<n>`,
+and the Voice page shows "sent via goblin" or "sent via herdr (fallback: <reason>)".
+
+### Truck verification checklist
+1. Mayor is running in `goblin-pin-mayor` (`tmux has-session -t =goblin-pin-mayor`) and is named `mayor`.
+2. Say a short phrase to it, e.g. "what time is it". Expect: the Voice page says **sent via goblin**,
+   the readback log has `voice_send target=goblin fallback_reason=none`, and the text shows in the TUI.
+3. The mayor's reply is spoken aloud.
+4. Fallback: `tmux kill-session` (or set `READBACK_VOICE_TARGET=herdr`) and say something; expect
+   `sent via herdr (fallback: no_session)` (or `target=herdr fallback_reason=none` when forced).
+5. Quotes in a phrase ("say it's \"fine\"") arrive literally, and a pause doesn't submit half a message.
+6. **Herdr is safe to close** once `target=goblin` has been logged for a few real sends and one reply
+   has been spoken. Removing herdr later = set `voice_target: goblin` and delete the fallback in `voice_send.deliver`.
